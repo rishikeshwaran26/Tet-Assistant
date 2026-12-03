@@ -39,3 +39,4 @@ test_audio.wav
 
 # Intermediate step backups (pre-Phase-1 baselines are retained)
 *.step*.bak
+*.phase2_*.bak

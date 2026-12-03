@@ -8,6 +8,7 @@ from PySide6.QtCore import QObject, Signal
 from PySide6.QtWidgets import QApplication
 
 from audio_capture import AudioCapture
+from command_executor import CommandExecutor
 from hotkey_monitor import LeftCtrlMonitor
 from ui.tet_ui import TetUI
 from wake_detector import SpeechSegment, SpeechSegmenter, normalize_and_match_wake_phrase
@@ -45,6 +46,7 @@ class TetAssistant:
         ui: TetUI,
         listening_timeout_seconds: float = LISTENING_TIMEOUT_SECONDS,
         hotkey_monitor: LeftCtrlMonitor | None = None,
+        command_executor: CommandExecutor | None = None,
     ):
         self.ui = ui
         self.running = True
@@ -55,6 +57,7 @@ class TetAssistant:
         self.listening_timeout_seconds = listening_timeout_seconds
         self._listening_started_at: float | None = None
         self._last_processed_segment_id = 0
+        self.command_executor = command_executor or CommandExecutor()
 
         self.signals = TetSignals()
         self.signals.state_changed.connect(self.ui.set_state)
@@ -220,6 +223,11 @@ class TetAssistant:
                 return
             if text:
                 print(f"Command heard: {text}", flush=True)
+                result = self.command_executor.execute(text)
+                if result.error:
+                    print(f"[COMMAND ERROR] {result.message}", file=sys.stderr, flush=True)
+                else:
+                    print(f"[COMMAND] {result.message}", flush=True)
             else:
                 print("Listening session ended (no intelligible speech).", flush=True)
             self._set_state("IDLE")
