@@ -30,6 +30,7 @@ __pycache__/
 *_log.txt
 whisper_diagnostic_log.txt
 test_audio.wav
+audio_samples/
 
 # Local databases and datasets
 *.db
