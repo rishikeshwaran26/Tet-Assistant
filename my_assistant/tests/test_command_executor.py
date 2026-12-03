@@ -180,7 +180,24 @@ class CommandExecutorTests(unittest.TestCase):
         self.assertEqual(chrome_target.name, "chrome")
 
     def test_command_initial_prompt_includes_target_app_vocabulary_cleanly(self):
-        for expected in ("Chrome", "Notepad", "Calculator", "VLC", "WhatsApp", "Visual Studio Code", "VS Code"):
+        for expected in (
+            "Chrome",
+            "Notepad",
+            "Calculator",
+            "VLC",
+            "WhatsApp",
+            "Visual Studio Code",
+            "VS Code",
+            "Minimize",
+            "Maximize",
+            "Restore",
+            "Switch to",
+            "Show desktops",
+            "Show Task View",
+            "Switch to desktop",
+            "Next desktop",
+            "Previous desktop",
+        ):
             self.assertIn(expected, COMMAND_INITIAL_PROMPT)
 
     def test_supported_commands_execute_with_shell_false(self):
@@ -609,6 +626,94 @@ class CommandExecutorTests(unittest.TestCase):
         self.assertFalse(result.executed)
         self.assertEqual(result.command_name, "notepad")
         self.assertIn("Access is denied", result.error or "")
+
+    def test_virtual_desktop_commands_dispatch_without_touching_app_windows(self):
+        from virtual_desktop_controller import VirtualDesktopController, VirtualDesktopState
+        from window_controller import WindowInfo
+        import uuid
+
+        d1 = uuid.UUID("00000000-0000-0000-0000-000000000001")
+        d2 = uuid.UUID("00000000-0000-0000-0000-000000000002")
+        state = {"idx": 1}
+        sent_hotkeys: list[str] = []
+        aumid_calls: list[tuple[str, str | None]] = []
+
+        def fake_state() -> VirtualDesktopState:
+            cur = d1 if state["idx"] == 1 else d2
+            return VirtualDesktopState(
+                desktop_ids=(d1, d2),
+                current_desktop_id=cur,
+                current_index=state["idx"],
+            )
+
+        def fake_hotkey(hk: str) -> bool:
+            sent_hotkeys.append(hk)
+            if hk == "next":
+                state["idx"] = min(2, state["idx"] + 1)
+            elif hk == "previous":
+                state["idx"] = max(1, state["idx"] - 1)
+            return True
+
+        win_calls: list[tuple[str, int]] = []
+        win_ctrl = WindowController(
+            window_enumerator=lambda: [
+                WindowInfo(
+                    hwnd=701,
+                    pid=7001,
+                    title="Chrome",
+                    class_name="Chrome_WidgetWin_1",
+                    exe_path=r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                    exe_name="chrome.exe",
+                )
+            ],
+            focus_window_fn=lambda hwnd: (win_calls.append(("focus", hwnd)) or True, None),
+        )
+        vd_ctrl = VirtualDesktopController(
+            state_reader=fake_state,
+            hotkey_sender=fake_hotkey,
+            sleep_fn=lambda _s: None,
+            verify_timeout_s=0.0,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            test_catalog, _ = _build_mock_catalog(Path(tmp))
+            executor = CommandExecutor(
+                catalog=test_catalog,
+                popen_fn=lambda args, **kw: self.popen_calls.append((args, kw)),
+                aumid_activator_fn=lambda aumid, args: aumid_calls.append((aumid, args)) or 0,
+                file_exists_fn=lambda _p: True,
+                window_controller=win_ctrl,
+                virtual_desktop_controller=vd_ctrl,
+            )
+
+            r1 = executor.execute("Show desktops.")
+            self.assertTrue(r1.executed)
+            self.assertEqual(r1.launch_method, "virtual_desktop")
+            self.assertEqual(sent_hotkeys[-1], "task_view")
+
+            r2 = executor.execute("Switch to desktop 2.")
+            self.assertTrue(r2.executed)
+            self.assertEqual(r2.command_name, "virtual_desktop_2")
+            self.assertEqual(sent_hotkeys[-1], "next")
+
+            r3 = executor.execute("Previous desktop.")
+            self.assertTrue(r3.executed)
+            self.assertEqual(r3.command_name, "virtual_desktop_previous")
+            self.assertEqual(sent_hotkeys[-1], "previous")
+
+            r4 = executor.execute("Switch to desktop 5.")
+            self.assertTrue(r4.matched)
+            self.assertFalse(r4.executed)
+            self.assertIn("does not exist", r4.message)
+
+            r5 = executor.execute("Switch to desktop 0.")
+            self.assertTrue(r5.matched)
+            self.assertFalse(r5.executed)
+            self.assertEqual(r5.error, "Invalid virtual desktop number")
+
+            # Confirm zero app window focus calls or launches were triggered by desktop commands
+            self.assertEqual(win_calls, [])
+            self.assertEqual(self.popen_calls, [])
+            self.assertEqual(aumid_calls, [])
 
 
 class TetAssistantCommandIntegrationTests(unittest.TestCase):

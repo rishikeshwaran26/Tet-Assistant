@@ -15,7 +15,9 @@ WAKE_INITIAL_PROMPT = "Hey Tet. Hello Tet."
 COMMAND_INITIAL_PROMPT = (
     "Open Chrome. Open Notepad. Open Calculator. "
     "Launch VLC. Start WhatsApp. Open Visual Studio Code. "
-    "Open VS Code. Close Firefox. Exit Settings."
+    "Open VS Code. Close Firefox. Exit Settings. "
+    "Minimize Chrome. Maximize Notepad. Restore Calculator. Switch to Chrome. "
+    "Show desktops. Show Task View. Switch to desktop 1. Next desktop. Previous desktop."
 )
 MAX_NO_SPEECH_PROB = 0.75
 DEFAULT_TEMPERATURE = 0.0

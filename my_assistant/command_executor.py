@@ -26,6 +26,11 @@ from window_controller import (
     WindowController,
     format_window_label,
 )
+from virtual_desktop_controller import (
+    VirtualDesktopCommand,
+    VirtualDesktopController,
+    parse_virtual_desktop_command,
+)
 
 
 SHELL_METACHAR_PATTERN = re.compile(r"[&|;$`<>{}()\\/=\[\]*~]")
@@ -354,12 +359,16 @@ class CommandExecutor:
         aumid_activator_fn: Callable[[str, str | None], int] | None = None,
         file_exists_fn: Callable[[Path], bool] | None = None,
         window_controller: WindowController | None = None,
+        virtual_desktop_controller: VirtualDesktopController | None = None,
     ):
         self._popen = popen_fn or subprocess.Popen
         self._which = which_fn or shutil.which
         self._file_exists_fn = file_exists_fn
         self._aumid_activator = aumid_activator_fn or activate_aumid
         self._window_controller = window_controller or WindowController()
+        self._virtual_desktop_controller = (
+            virtual_desktop_controller or VirtualDesktopController()
+        )
         self._catalog_lock = threading.Lock()
         self._catalog: AppCatalog | None = None
         self._compact_index: dict[str, tuple[CatalogEntry, ...]] = {}
@@ -478,6 +487,10 @@ class CommandExecutor:
 
     def execute(self, raw_text: str) -> CommandResult:
         """Normalize, match against allowlist/catalog, validate, and safely launch or close an app."""
+        vd_cmd = parse_virtual_desktop_command(raw_text)
+        if vd_cmd is not None:
+            return self._execute_virtual_desktop(vd_cmd)
+
         if not self._use_catalog:
             return self._execute_legacy_targets(raw_text)
 
@@ -708,6 +721,52 @@ class CommandExecutor:
             message=res.message,
             error=res.error,
             action=action,
+        )
+
+    def _execute_virtual_desktop(self, vd_cmd: VirtualDesktopCommand) -> CommandResult:
+        """Execute a validated Windows 11 Virtual Desktop command."""
+        res = self._virtual_desktop_controller.execute_command(vd_cmd)
+        if res.action == "task_view":
+            cmd_name = "virtual_desktop_task_view"
+        elif res.action == "next":
+            cmd_name = "virtual_desktop_next"
+        elif res.action == "previous":
+            cmd_name = "virtual_desktop_previous"
+        elif res.target_number is not None:
+            cmd_name = f"virtual_desktop_{res.target_number}"
+        else:
+            cmd_name = "virtual_desktop"
+
+        if res.status in ("task_view_opened", "switched"):
+            return CommandResult(
+                matched=True,
+                executed=True,
+                command_name=cmd_name,
+                normalized_text=vd_cmd.normalized_text,
+                message=res.message,
+                launch_method="virtual_desktop",
+                action="virtual_desktop",
+            )
+
+        if res.status in ("already_active", "boundary"):
+            return CommandResult(
+                matched=True,
+                executed=False,
+                command_name=cmd_name,
+                normalized_text=vd_cmd.normalized_text,
+                message=res.message,
+                error=None,
+                action="virtual_desktop",
+            )
+
+        return CommandResult(
+            matched=True,
+            executed=False,
+            command_name=cmd_name,
+            normalized_text=vd_cmd.normalized_text,
+            message=res.message,
+            error=res.error,
+            action="virtual_desktop",
         )
 
     def _execute_close(self, lookup: CatalogLookupResult, normalized: str) -> CommandResult:
