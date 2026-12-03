@@ -29,7 +29,14 @@ from tet import TetAssistant
 from ui.tet_ui import TetUI
 from wake_detector import SpeechSegment
 from whisper_loader import COMMAND_INITIAL_PROMPT
-from window_controller import WindowController, WindowInfo
+from window_controller import (
+    SW_MAXIMIZE,
+    SW_MINIMIZE,
+    SW_RESTORE,
+    SW_SHOWMINNOACTIVE,
+    WindowController,
+    WindowInfo,
+)
 
 
 def _touch_exe(path: Path) -> Path:
@@ -150,7 +157,7 @@ class CommandExecutorTests(unittest.TestCase):
         )
 
     def test_normalization(self):
-        from command_executor import parse_close_command, parse_launch_command
+        from command_executor import parse_close_command, parse_launch_command, parse_window_command
 
         self.assertEqual(normalize_command_text("Open Chrome."), "open chrome")
         self.assertEqual(normalize_command_text("  Please, open   Notepad now! "), "open notepad")
@@ -163,6 +170,11 @@ class CommandExecutorTests(unittest.TestCase):
         self.assertEqual(parse_close_command("Close Chrome."), ("close", "chrome", "close chrome"))
         self.assertEqual(parse_close_command("Exit Notepad now!"), ("exit", "notepad", "exit notepad"))
         self.assertEqual(parse_close_command("Open Chrome"), (None, "", "open chrome"))
+        self.assertEqual(parse_window_command("Please minimize Chrome now."), ("minimize", "minimize", "chrome", "minimize chrome"))
+        self.assertEqual(parse_window_command("Maximise VS Code"), ("maximize", "maximise", "vs code", "maximise vs code"))
+        self.assertEqual(parse_window_command("Restore Notepad!"), ("restore", "restore", "notepad", "restore notepad"))
+        self.assertEqual(parse_window_command("Switch to Chrome."), ("switch", "switch to", "chrome", "switch to chrome"))
+        self.assertEqual(parse_window_command("Switch Chrome"), (None, None, "", "switch chrome"))
         chrome_target = self.executor.match("open chrome")
         self.assertIsNotNone(chrome_target)
         self.assertEqual(chrome_target.name, "chrome")
@@ -312,6 +324,96 @@ class CommandExecutorTests(unittest.TestCase):
             self.assertTrue(ambig_res.ambiguous)
             self.assertEqual(len(ambig_res.candidates), 2)
             self.assertEqual(posted_closes, [])
+
+    def test_voice_minimize_maximize_restore_and_switch_commands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            catalog, paths = _build_mock_catalog(Path(tmp))
+            open_windows = [
+                WindowInfo(20, 2001, "Tab - Google Chrome", "Chrome_WidgetWin_1", str(paths["chrome"]), "chrome.exe"),
+                WindowInfo(21, 2002, "notes.txt - Notepad", "Notepad", str(paths["notepad"]), "notepad.exe", is_minimized=True),
+                WindowInfo(22, 2003, "workspace - Visual Studio Code", "Chrome_WidgetWin_1", str(paths["vscode_user"]), "code.exe", is_maximized=True),
+                WindowInfo(
+                    23, 2004, "WhatsApp", "WinUIDesktopWin32WindowClass",
+                    r"C:\Program Files\WindowsApps\5319275A.WhatsAppDesktop_1.0_x64__cv1g1gvanyjgm\WhatsApp.exe",
+                    "whatsapp.exe",
+                    aumid="5319275a.whatsappdesktop_cv1g1gvanyjgm!app",
+                    package_family_name="5319275a.whatsappdesktop_cv1g1gvanyjgm",
+                ),
+            ]
+            actions_log: list[tuple[str, int, int]] = []
+            fg_state = {"hwnd": 20}
+
+            executor = CommandExecutor(
+                catalog=catalog,
+                popen_fn=lambda *a, **kw: self.fail("Popen must not run on window management commands"),
+                window_controller=WindowController(
+                    window_enumerator=lambda: open_windows,
+                    show_window_fn=lambda hwnd, cmd: (actions_log.append(("show", hwnd, cmd)) or True),
+                    focus_window_fn=lambda hwnd: (actions_log.append(("focus", hwnd, 0)) or (True, None)),
+                    foreground_window_fn=lambda: fg_state["hwnd"],
+                    current_pid_fn=lambda: 9999,
+                ),
+            )
+
+            # Minimize active Chrome -> SW_MINIMIZE
+            res_min = executor.execute("Minimize Chrome.")
+            self.assertTrue(res_min.matched)
+            self.assertTrue(res_min.executed)
+            self.assertEqual(res_min.action, "minimize")
+            self.assertEqual(actions_log, [("show", 20, SW_MINIMIZE)])
+
+            # Maximize WhatsApp -> SW_MAXIMIZE
+            actions_log.clear()
+            res_max = executor.execute("Maximize WhatsApp.")
+            self.assertTrue(res_max.executed)
+            self.assertEqual(res_max.action, "maximize")
+            self.assertEqual(actions_log, [("show", 23, SW_MAXIMIZE)])
+
+            # Restore already-maximized VS Code (via dual-install alias resolution) -> SW_RESTORE
+            actions_log.clear()
+            res_rest = executor.execute("Restore V.S. Code.")
+            self.assertTrue(res_rest.executed)
+            self.assertEqual(res_rest.action, "restore")
+            self.assertEqual(actions_log, [("show", 22, SW_RESTORE)])
+
+            # Switch to minimized Notepad -> SW_RESTORE before focus
+            actions_log.clear()
+            res_sw_np = executor.execute("Switch to Notepad.")
+            self.assertTrue(res_sw_np.executed)
+            self.assertEqual(res_sw_np.action, "switch")
+            self.assertEqual(actions_log, [("show", 21, SW_RESTORE), ("focus", 21, 0)])
+
+            # Switch to already-maximized background VS Code -> no SW_RESTORE
+            actions_log.clear()
+            res_sw_vs = executor.execute("Switch to Visual Studio Code.")
+            self.assertTrue(res_sw_vs.executed)
+            self.assertEqual(actions_log, [("focus", 22, 0)])
+
+            # "Minimize all windows" is explicitly NOT implemented / deferred
+            actions_log.clear()
+            for bulk in ("Minimize all windows.", "Minimize everything", "Minimize all"):
+                bulk_res = executor.execute(bulk)
+                self.assertFalse(bulk_res.matched, bulk)
+                self.assertFalse(bulk_res.executed, bulk)
+            self.assertEqual(actions_log, [])
+
+            # Multi-window ambiguity refuses switch/minimize cleanly
+            open_windows.append(
+                WindowInfo(24, 2001, "Docs - Google Chrome", "Chrome_WidgetWin_1", str(paths["chrome"]), "chrome.exe")
+            )
+            ambig_sw = executor.execute("Switch to Chrome.")
+            self.assertTrue(ambig_sw.matched)
+            self.assertFalse(ambig_sw.executed)
+            self.assertTrue(ambig_sw.ambiguous)
+            self.assertEqual(len(ambig_sw.candidates), 2)
+            self.assertEqual(actions_log, [])
+
+            # Not open -> clean non-error message
+            not_open = executor.execute("Minimize VLC.")
+            self.assertTrue(not_open.matched)
+            self.assertFalse(not_open.executed)
+            self.assertIsNone(not_open.error)
+            self.assertIn("not currently open", not_open.message.lower())
 
     def test_universal_catalog_verbs_aliases_and_dual_launch_backends(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -625,21 +727,29 @@ class TetAssistantCommandIntegrationTests(unittest.TestCase):
                 "Hey Tet.",
                 "Launch VLC.",
                 "Hey Tet.",
+                "Minimize VLC.",
+                "Hey Tet.",
+                "Switch to VLC.",
+                "Hey Tet.",
                 "Close VLC.",
             ])
             assistant.transcribe_audio = lambda _audio, initial_prompt=None: next(transcripts)
 
             posted_closes: list[int] = []
+            sw_events: list[tuple[str, int, int]] = []
             executor._window_controller = WindowController(
                 window_enumerator=lambda: [
                     WindowInfo(91, 9100, "VLC media player", "QtQWindowIcon", str(paths["vlc"]), "vlc.exe"),
                 ],
                 post_close_fn=lambda hwnd: (posted_closes.append(hwnd) or True),
+                show_window_fn=lambda hwnd, cmd: (sw_events.append(("show", hwnd, cmd)) or True),
+                focus_window_fn=lambda hwnd: (sw_events.append(("focus", hwnd, 0)) or (True, None)),
+                foreground_window_fn=lambda: 100,
                 current_pid_fn=lambda: 9999,
             )
 
             q = queue.Queue()
-            for idx in range(1, 9):
+            for idx in range(1, 13):
                 q.put(SpeechSegment(idx, np.zeros(1600, dtype=np.float32), 4, 0.1, 0.1))
             assistant.segmenter.utterance_queue = q
 
@@ -663,6 +773,7 @@ class TetAssistantCommandIntegrationTests(unittest.TestCase):
             self.assertEqual(aumid_calls, [("5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App", None)])
             self.assertEqual(len(popen_calls), 1)
             self.assertEqual(popen_calls[0][0], [str(paths["vlc"])])
+            self.assertEqual(sw_events, [("show", 91, SW_SHOWMINNOACTIVE), ("focus", 91, 0)])
             self.assertEqual(posted_closes, [91])
             self.assertEqual(assistant.state, "IDLE")
 

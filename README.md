@@ -29,19 +29,19 @@ Tet is a Windows desktop voice assistant prototype built with Python, PySide6, F
   - Reduced `DEFAULT_NO_REPEAT_NGRAM_SIZE` from `3` to `2` to prevent 2-token command repetitions (`"Open Chrome. Open Chrome"`, `"Open Calculator. Open Calculator"`), achieving **`9/9` clean** and **`9/9` noisy-tail** command accuracy while maintaining **`5/6` (`83.3%`)** wake recognition and **`0/2`** room-noise false triggers.
   - Updated `TetAssistant.process_segment()` and `_set_state(..., reset_listening_timer=False)` so empty/unintelligible speech segments during `LISTENING` keep listening until the existing 15-second timeout instead of returning prematurely to `IDLE` (**`14/14`** unit tests passing).
 
-### Phase 2.5 (Steps 1B–2B) — Universal Discovery, Voice Launching, Closing & Recognition
+### Phase 2.5 (Steps 1B–2C) — Universal Discovery, Launching, Closing & Window Management
 - **Read-Only Multi-Source Discovery (`my_assistant/app_discovery.py`):** Builds an immutable, deduplicated `AppCatalog` using Windows COM and standard-library APIs with zero admin privileges and zero third-party packages (`core_builtin`, `system_curated`, `FOLDERID_AppsFolder`, Start Menu `.lnk` via COM `IShellLinkW`, and 32/64-bit Registry `App Paths`).
 - **Command Recognition Tuning (`my_assistant/whisper_loader.py`):** Expanded `COMMAND_INITIAL_PROMPT` cleanly (`"Open Chrome. Open Notepad. Open Calculator. Launch VLC. Start WhatsApp. Open Visual Studio Code. Open VS Code. Close Firefox. Exit Settings."`) while keeping CUDA `tiny.en`, `9/9 (100.0%)` clean and noisy-tail baseline accuracy, `0` noise hallucinations, and untouched general English transcription.
 - **Universal Voice Launching (`my_assistant/command_executor.py`, `my_assistant/tet.py`):**
   - Supports **`open`**, **`launch`**, **`start`**, and **`run`** against discovered `AppCatalog` entries and compact aliases (`V.L.C.`, `V.S. Code.`, `What's App.`).
   - Launches Win32 desktop binaries via `subprocess.Popen(..., shell=False)` and packaged Store/MSIX apps via COM `IApplicationActivationManager::ActivateApplication`; blocks ambiguous installs/aliases without guessing.
-- **Safe Graceful Application Closing (`my_assistant/window_controller.py`, `my_assistant/command_executor.py`):**
-  - Supports **`close`** and **`exit`** verbs across discovered desktop and packaged Windows apps (e.g., `Close Notepad`, `Close Chrome`, `Close VLC`, `Close WhatsApp`, `Close Visual Studio Code`, `Close Firefox`, `Close Calculator`).
-  - Inspects visible, unowned, uncloaked windows via Win32 `EnumWindows` (including child `PackageFamilyName` / `AUMID` matching inside `ApplicationFrameHost.exe` for Store/UWP frames) and posts graceful async `WM_CLOSE` (allowing unsaved-work Save prompts without `TerminateProcess` or `taskkill /F`).
-  - Refuses closing Tet itself, critical OS processes/shells (`explorer.exe`, `taskmgr.exe`, `settings`, `cmd.exe`, `powershell.exe`), and multiple ambiguous open windows (prompting which window to close), and reports clearly when no matching window is open.
+- **Safe Graceful Closing & Window Management (`my_assistant/window_controller.py`, `my_assistant/command_executor.py`):**
+  - Supports **`close`**, **`exit`**, **`minimize`**, **`maximize`**, **`restore`**, and **`switch to`** commands across discovered desktop and packaged Windows apps (e.g., `Minimize Chrome`, `Maximize Chrome`, `Restore Chrome`, `Switch to Chrome`, `Switch to Notepad`, `Close VLC`).
+  - Inspects visible, unowned, uncloaked windows via Win32 `EnumWindows` (tracking `IsIconic`/`IsZoomed` state and child `PackageFamilyName` / `AUMID` matching inside `ApplicationFrameHost.exe` for Store/UWP frames), uses async `ShowWindowAsync` / `WM_CLOSE` (allowing unsaved-work Save prompts without `TerminateProcess` or `taskkill /F`), restores minimized windows before switching without un-maximizing already-maximized windows, and verifies foreground focus via `SetForegroundWindow` + bounded `AttachThreadInput` fallback.
+  - Protects Tet itself and critical OS processes/shells (`explorer.exe`, `taskmgr.exe`, `settings`, `cmd.exe`, `powershell.exe`), refuses ambiguous multi-window matches without guessing, defers bulk window operations (`"Minimize all windows"`), and reports Windows foreground/UIPI restrictions or missing windows clearly.
 - **Verification & Current Limitations:**
-  - Verified **`33/33`** unit tests passing (`tests/`) and **`9/9 (100.0%)`** baseline command accuracy on the 17-WAV benchmark (`5/6` wake phrases, `0` noise false triggers).
-  - *Limitations:* Live interactive microphone tests across physical desktop windows and unsaved-document Save prompts await manual voice verification; multi-window close conflicts and multi-install launches ask the user to clarify rather than guessing interactively yet.
+  - Verified **`38/38`** unit tests passing (`tests/`, Win32 APIs mocked in unit tests) and **`9/9 (100.0%)`** baseline command accuracy on the 17-WAV benchmark (`5/6` wake phrases, `0` noise false triggers).
+  - *Limitations:* Live interactive voice and desktop verification of Step 2C window actions (`Minimize`/`Maximize`/`Restore`/`Switch to` on real desktop/UWP windows, foreground lock behavior, and multi-window prompts) awaits manual user testing; `"Minimize all windows"` remains intentionally deferred.
 
 ## Project Structure
 
@@ -52,9 +52,9 @@ my_assistant/
 ├── audio_capture.py        # Single-stream Realtek microphone capture
 ├── wake_detector.py        # Speech segmentation & wake-phrase matching
 ├── hotkey_monitor.py       # 5-second Left Ctrl monitor (VK_LCONTROL)
-├── command_executor.py     # Safe catalog-driven app matcher, launcher & closer
+├── command_executor.py     # Safe catalog-driven app matcher, launcher & window commands
 ├── app_discovery.py        # Windows application discovery & AppCatalog builder
-├── window_controller.py    # Win32 EnumWindows inspector & graceful WM_CLOSE closer
+├── window_controller.py    # Win32 EnumWindows inspector, WM_CLOSE & async window controller
 ├── record_baseline_samples.py # Interactive 17-sample baseline WAV recorder
 ├── benchmark_baseline.py   # Offline segmenter + Whisper accuracy benchmark
 ├── ui/

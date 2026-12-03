@@ -22,6 +22,7 @@ from app_discovery import (
     validate_shortcut_arguments,
 )
 from window_controller import (
+    WindowAction,
     WindowController,
     format_window_label,
 )
@@ -47,6 +48,24 @@ TRAILING_FILLERS = (
 
 SUPPORTED_LAUNCH_VERBS: tuple[str, ...] = ("open", "launch", "start", "run")
 SUPPORTED_CLOSE_VERBS: tuple[str, ...] = ("close", "exit")
+SUPPORTED_WINDOW_STATE_VERBS: dict[str, WindowAction] = {
+    "minimize": "minimize",
+    "minimise": "minimize",
+    "maximize": "maximize",
+    "maximise": "maximize",
+    "restore": "restore",
+}
+SUPPORTED_SWITCH_PREFIXES: tuple[str, ...] = ("switch to ",)
+REJECTED_BULK_WINDOW_QUERIES: frozenset[str] = frozenset(
+    {
+        "all",
+        "all window",
+        "all windows",
+        "every window",
+        "windows",
+        "everything",
+    }
+)
 
 _CORE_COMMAND_NAMES: dict[str, str] = {
     "google chrome": "chrome",
@@ -177,15 +196,44 @@ def parse_close_command(raw_text: str) -> tuple[str | None, str, str]:
     return words[0], " ".join(words[1:]), normalized
 
 
+def parse_window_command(raw_text: str) -> tuple[WindowAction | None, str | None, str, str]:
+    """Extract `(action, verb, query_text, normalized)` for close/minimize/maximize/restore/switch."""
+    normalized = normalize_command_text(raw_text)
+    if not normalized:
+        return None, None, "", ""
+
+    for prefix in SUPPORTED_SWITCH_PREFIXES:
+        if normalized.startswith(prefix):
+            query = normalized[len(prefix):].strip()
+            if query:
+                return "switch", prefix.strip(), query, normalized
+            return None, None, "", normalized
+
+    words = normalized.split()
+    if len(words) < 2:
+        return None, None, "", normalized
+
+    first = words[0]
+    query = " ".join(words[1:])
+    if first in SUPPORTED_CLOSE_VERBS:
+        return "close", first, query, normalized
+
+    mapped_action = SUPPORTED_WINDOW_STATE_VERBS.get(first)
+    if mapped_action is not None:
+        return mapped_action, first, query, normalized
+
+    return None, None, "", normalized
+
+
 def parse_voice_command(raw_text: str) -> tuple[str | None, str | None, str, str]:
-    """Extract `(action, verb, query_text, normalized)` for launch or close commands."""
+    """Extract `(action, verb, query_text, normalized)` for launch or window commands."""
     verb, query, normalized = parse_launch_command(raw_text)
     if verb is not None:
         return "launch", verb, query, normalized
 
-    c_verb, c_query, _ = parse_close_command(raw_text)
-    if c_verb is not None:
-        return "close", c_verb, c_query, normalized
+    w_action, w_verb, w_query, w_norm = parse_window_command(raw_text)
+    if w_action is not None:
+        return w_action, w_verb, w_query, w_norm
 
     return None, None, "", normalized
 
@@ -443,6 +491,16 @@ class CommandExecutor:
                 message=f"Unknown or unsupported command: {raw_text.strip()!r}",
             )
 
+        if action != "launch" and query in REJECTED_BULK_WINDOW_QUERIES:
+            return CommandResult(
+                matched=False,
+                executed=False,
+                command_name=None,
+                normalized_text=normalized,
+                message=f"Unknown or unsupported command: {raw_text.strip()!r}",
+                action=action,
+            )
+
         lookup = self._lookup_catalog(verb, query)
         if lookup.status == "not_found":
             return CommandResult(
@@ -454,8 +512,8 @@ class CommandExecutor:
                 action=action,
             )
 
-        if action == "close":
-            return self._execute_close(lookup, normalized)
+        if action in ("close", "minimize", "maximize", "restore", "switch"):
+            return self._execute_window_action(lookup, action=action, normalized=normalized)
 
         if lookup.status == "ambiguous":
             cand_labels = tuple(_format_candidate_label(c) for c in lookup.candidates)
@@ -549,8 +607,14 @@ class CommandExecutor:
             launch_method="aumid",
         )
 
-    def _execute_close(self, lookup: CatalogLookupResult, normalized: str) -> CommandResult:
-        """Gracefully close open window(s) matched via discovered catalog entries."""
+    def _execute_window_action(
+        self,
+        lookup: CatalogLookupResult,
+        *,
+        action: WindowAction,
+        normalized: str,
+    ) -> CommandResult:
+        """Safely execute a single-app window management action via WindowController."""
         candidates = lookup.candidates
         if not candidates and lookup.entry is not None:
             candidates = (lookup.entry,)
@@ -566,15 +630,15 @@ class CommandExecutor:
                 normalized_text=normalized,
                 message=(
                     f"Multiple applications match '{lookup.query}': {'; '.join(cand_labels)}. "
-                    "Please specify which application you want to close."
+                    f"Please specify which application you want to {action}."
                 ),
                 error="Ambiguous application name",
                 ambiguous=True,
                 candidates=cand_labels,
-                action="close",
+                action=action,
             )
 
-        # Ensure close candidates pass catalog safety checks (no unsafe display names/interpreters)
+        # Ensure target candidates pass catalog safety checks (no unsafe display names/interpreters)
         for cand in candidates:
             blocked_name = _is_blocked_display_name(cand.display_name)
             if blocked_name is not None:
@@ -585,46 +649,55 @@ class CommandExecutor:
                     normalized_text=normalized,
                     message=f"Refused unsafe application entry '{cand.display_name}'.",
                     error=f"Unsafe catalog entry: {blocked_name}",
-                    action="close",
+                    action=action,
                 )
 
         cmd_name = _canonical_command_name(candidates[0])
-        close_res = self._window_controller.close_for_entries(candidates, query_label=lookup.query)
+        res = self._window_controller.perform_action_for_entries(
+            candidates, action=action, query_label=lookup.query
+        )
 
-        if close_res.status == "closed":
+        method_map = {
+            "closed": "wm_close",
+            "minimized": "show_window",
+            "maximized": "show_window",
+            "restored": "show_window",
+            "switched": "set_foreground",
+        }
+        if res.status in method_map:
             return CommandResult(
                 matched=True,
                 executed=True,
                 command_name=cmd_name,
                 normalized_text=normalized,
-                message=close_res.message,
-                launch_method="wm_close",
-                action="close",
+                message=res.message,
+                launch_method=method_map[res.status],
+                action=action,
             )
 
-        if close_res.status == "ambiguous":
-            win_labels = tuple(format_window_label(w) for w in close_res.matched_windows)
+        if res.status == "ambiguous":
+            win_labels = tuple(format_window_label(w) for w in res.matched_windows)
             return CommandResult(
                 matched=True,
                 executed=False,
                 command_name=cmd_name,
                 normalized_text=normalized,
-                message=close_res.message,
-                error=close_res.error,
+                message=res.message,
+                error=res.error,
                 ambiguous=True,
                 candidates=win_labels,
-                action="close",
+                action=action,
             )
 
-        if close_res.status == "not_open":
+        if res.status in ("not_open", "already_in_state", "already_active"):
             return CommandResult(
                 matched=True,
                 executed=False,
                 command_name=cmd_name,
                 normalized_text=normalized,
-                message=close_res.message,
+                message=res.message,
                 error=None,
-                action="close",
+                action=action,
             )
 
         return CommandResult(
@@ -632,10 +705,14 @@ class CommandExecutor:
             executed=False,
             command_name=cmd_name,
             normalized_text=normalized,
-            message=close_res.message,
-            error=close_res.error,
-            action="close",
+            message=res.message,
+            error=res.error,
+            action=action,
         )
+
+    def _execute_close(self, lookup: CatalogLookupResult, normalized: str) -> CommandResult:
+        """Backward-compatible wrapper for window closing."""
+        return self._execute_window_action(lookup, action="close", normalized=normalized)
 
     def _execute_legacy_targets(self, raw_text: str) -> CommandResult:
         normalized = normalize_command_text(raw_text)

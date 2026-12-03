@@ -6,8 +6,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app_discovery import CatalogEntry, SOURCE_APPS_FOLDER, SOURCE_CORE_BUILTIN, SOURCE_START_MENU_USER
 from window_controller import (
+    SW_MAXIMIZE,
+    SW_MINIMIZE,
+    SW_RESTORE,
+    SW_SHOWMINNOACTIVE,
     WindowController,
     WindowInfo,
+    attempt_foreground_activation,
     enumerate_top_level_windows,
 )
 
@@ -257,6 +262,219 @@ class WindowControllerTests(unittest.TestCase):
     def test_readonly_win32_enumeration_does_not_crash(self):
         windows = enumerate_top_level_windows()
         self.assertIsInstance(windows, list)
+
+    def test_minimize_maximize_restore_state_transitions_and_idempotency(self):
+        chrome_entry = _exe_entry("Google Chrome", Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"), source=SOURCE_CORE_BUILTIN)
+        sw_calls: list[tuple[int, int]] = []
+
+        # 1. Foreground Chrome -> SW_MINIMIZE; Background Chrome -> SW_SHOWMINNOACTIVE
+        chrome_normal = WindowInfo(701, 7001, "Tab - Google Chrome", "Chrome_WidgetWin_1", r"C:\Program Files\Google\Chrome\Application\chrome.exe", "chrome.exe")
+        fg_ctrl = WindowController(
+            window_enumerator=lambda: [chrome_normal],
+            show_window_fn=lambda hwnd, cmd: (sw_calls.append((hwnd, cmd)) or True),
+            foreground_window_fn=lambda: 701,
+            current_pid_fn=lambda: 9999,
+        )
+        res_min_fg = fg_ctrl.perform_action_for_entries((chrome_entry,), action="minimize", query_label="chrome")
+        self.assertEqual(res_min_fg.status, "minimized")
+        self.assertEqual(sw_calls, [(701, SW_MINIMIZE)])
+
+        sw_calls.clear()
+        bg_ctrl = WindowController(
+            window_enumerator=lambda: [chrome_normal],
+            show_window_fn=lambda hwnd, cmd: (sw_calls.append((hwnd, cmd)) or True),
+            foreground_window_fn=lambda: 9998,
+            current_pid_fn=lambda: 9999,
+        )
+        res_min_bg = bg_ctrl.perform_action_for_entries((chrome_entry,), action="minimize", query_label="chrome")
+        self.assertEqual(res_min_bg.status, "minimized")
+        self.assertEqual(sw_calls, [(701, SW_SHOWMINNOACTIVE)])
+
+        # 2. Already minimized -> idempotent no-op, ShowWindowAsync not called
+        sw_calls.clear()
+        chrome_min = WindowInfo(701, 7001, "Tab - Google Chrome", "Chrome_WidgetWin_1", r"C:\Program Files\Google\Chrome\Application\chrome.exe", "chrome.exe", is_minimized=True)
+        already_min_ctrl = WindowController(
+            window_enumerator=lambda: [chrome_min],
+            show_window_fn=lambda hwnd, cmd: (sw_calls.append((hwnd, cmd)) or True),
+            current_pid_fn=lambda: 9999,
+        )
+        res_min_noop = already_min_ctrl.perform_action_for_entries((chrome_entry,), action="minimize", query_label="chrome")
+        self.assertEqual(res_min_noop.status, "already_in_state")
+        self.assertEqual(sw_calls, [])
+
+        # Maximize from minimized works (SW_MAXIMIZE)
+        res_max_from_min = already_min_ctrl.perform_action_for_entries((chrome_entry,), action="maximize", query_label="chrome")
+        self.assertEqual(res_max_from_min.status, "maximized")
+        self.assertEqual(sw_calls, [(701, SW_MAXIMIZE)])
+
+        # 3. Already maximized -> idempotent no-op; Restore un-maximizes cleanly (SW_RESTORE)
+        sw_calls.clear()
+        chrome_max = WindowInfo(701, 7001, "Tab - Google Chrome", "Chrome_WidgetWin_1", r"C:\Program Files\Google\Chrome\Application\chrome.exe", "chrome.exe", is_maximized=True)
+        max_ctrl = WindowController(
+            window_enumerator=lambda: [chrome_max],
+            show_window_fn=lambda hwnd, cmd: (sw_calls.append((hwnd, cmd)) or True),
+            current_pid_fn=lambda: 9999,
+        )
+        res_max_noop = max_ctrl.perform_action_for_entries((chrome_entry,), action="maximize", query_label="chrome")
+        self.assertEqual(res_max_noop.status, "already_in_state")
+        self.assertEqual(sw_calls, [])
+
+        res_restore_max = max_ctrl.perform_action_for_entries((chrome_entry,), action="restore", query_label="chrome")
+        self.assertEqual(res_restore_max.status, "restored")
+        self.assertEqual(sw_calls, [(701, SW_RESTORE)])
+
+        # 4. Already normal (neither minimized nor maximized) -> Restore is no-op
+        sw_calls.clear()
+        res_restore_noop = bg_ctrl.perform_action_for_entries((chrome_entry,), action="restore", query_label="chrome")
+        self.assertEqual(res_restore_noop.status, "already_in_state")
+        self.assertEqual(sw_calls, [])
+
+    def test_switch_restores_minimized_preserves_maximized_and_verifies_foreground(self):
+        notepad_entry = _exe_entry("Notepad", Path(r"C:\Windows\System32\notepad.exe"), source=SOURCE_CORE_BUILTIN)
+        events: list[str] = []
+
+        # 1. Minimized Notepad -> SW_RESTORE BEFORE SetForeground activation
+        np_min = WindowInfo(801, 8001, "notes.txt - Notepad", "Notepad", r"C:\Windows\System32\notepad.exe", "notepad.exe", is_minimized=True)
+        min_ctrl = WindowController(
+            window_enumerator=lambda: [np_min],
+            show_window_fn=lambda hwnd, cmd: (events.append(f"show:{hwnd}:{cmd}") or True),
+            focus_window_fn=lambda hwnd: (events.append(f"focus:{hwnd}") or (True, None)),
+            foreground_window_fn=lambda: 100,
+            current_pid_fn=lambda: 9999,
+        )
+        res_min_switch = min_ctrl.perform_action_for_entries((notepad_entry,), action="switch", query_label="notepad")
+        self.assertEqual(res_min_switch.status, "switched")
+        self.assertEqual(events, [f"show:801:{SW_RESTORE}", "focus:801"])
+
+        # 2. Already maximized background Notepad -> MUST NOT call SW_RESTORE (preserves maximized state)
+        events.clear()
+        np_max = WindowInfo(802, 8002, "notes.txt - Notepad", "Notepad", r"C:\Windows\System32\notepad.exe", "notepad.exe", is_maximized=True)
+        max_ctrl = WindowController(
+            window_enumerator=lambda: [np_max],
+            show_window_fn=lambda hwnd, cmd: (events.append(f"show:{hwnd}:{cmd}") or True),
+            focus_window_fn=lambda hwnd: (events.append(f"focus:{hwnd}") or (True, None)),
+            foreground_window_fn=lambda: 100,
+            current_pid_fn=lambda: 9999,
+        )
+        res_max_switch = max_ctrl.perform_action_for_entries((notepad_entry,), action="switch", query_label="notepad")
+        self.assertEqual(res_max_switch.status, "switched")
+        self.assertEqual(events, ["focus:802"])
+
+        # 3. Already foreground active window -> already_active without unnecessary API calls
+        events.clear()
+        active_ctrl = WindowController(
+            window_enumerator=lambda: [np_max],
+            show_window_fn=lambda hwnd, cmd: (events.append(f"show:{hwnd}:{cmd}") or True),
+            focus_window_fn=lambda hwnd: (events.append(f"focus:{hwnd}") or (True, None)),
+            foreground_window_fn=lambda: 802,
+            current_pid_fn=lambda: 9999,
+        )
+        res_active = active_ctrl.perform_action_for_entries((notepad_entry,), action="switch", query_label="notepad")
+        self.assertEqual(res_active.status, "already_active")
+        self.assertEqual(events, [])
+
+        # 4. Windows foreground lock / UIPI failure reported cleanly
+        fail_ctrl = WindowController(
+            window_enumerator=lambda: [np_max],
+            show_window_fn=lambda *_a: True,
+            focus_window_fn=lambda _hwnd: (False, "Windows prevented foreground focus transfer"),
+            foreground_window_fn=lambda: 100,
+            current_pid_fn=lambda: 9999,
+        )
+        res_locked = fail_ctrl.perform_action_for_entries((notepad_entry,), action="switch", query_label="notepad")
+        self.assertEqual(res_locked.status, "error")
+        self.assertIn("prevented foreground focus", res_locked.error or "")
+
+    def test_attempt_foreground_activation_attach_detach_and_uipi_failure(self):
+        # 1. Direct SetForegroundWindow fails -> AttachThreadInput attaches, retries, and detaches reliably
+        state = {"fg": 100, "attached": []}
+
+        def fake_set_fg_retry(hwnd: int) -> bool:
+            if len(state["attached"]) == 1 and state["attached"][0][2] is True:
+                state["fg"] = hwnd
+                return True
+            return False
+
+        ok, err = attempt_foreground_activation(
+            200,
+            is_window_fn=lambda _h: True,
+            get_foreground_fn=lambda: state["fg"],
+            set_foreground_fn=fake_set_fg_retry,
+            bring_to_top_fn=lambda _h: True,
+            get_thread_id_fn=lambda h: 1111 if h == 100 else 2222,
+            current_thread_id_fn=lambda: 3333,
+            attach_thread_input_fn=lambda c, t, f: (state["attached"].append((c, t, f)) or True),
+        )
+        self.assertTrue(ok)
+        self.assertIsNone(err)
+        self.assertEqual(state["attached"], [(3333, 1111, True), (3333, 1111, False)])
+
+        # 2. UIPI blocks transfer -> reports failure honestly after clean detach
+        detach_log: list[bool] = []
+        ok_blocked, err_blocked = attempt_foreground_activation(
+            200,
+            is_window_fn=lambda _h: True,
+            get_foreground_fn=lambda: 100,
+            set_foreground_fn=lambda _h: False,
+            bring_to_top_fn=lambda _h: False,
+            get_thread_id_fn=lambda _h: 1111,
+            current_thread_id_fn=lambda: 3333,
+            attach_thread_input_fn=lambda _c, _t, f: (detach_log.append(f) or True),
+        )
+        self.assertFalse(ok_blocked)
+        self.assertIn("foreground focus transfer", err_blocked or "")
+        self.assertEqual(detach_log, [True, False])
+
+    def test_uwp_window_management_and_protections(self):
+        calc_entry = _exe_entry("Calculator", Path(r"C:\Windows\System32\calc.exe"), source=SOURCE_CORE_BUILTIN)
+        settings_entry = _aumid_entry("Settings", "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel")
+        tet_entry = _exe_entry("Tet", Path(r"C:\Python314\python.exe"))
+
+        calc_frame = WindowInfo(
+            901, 4000, "Calculator", "ApplicationFrameWindow",
+            r"C:\Windows\System32\ApplicationFrameHost.exe", "applicationframehost.exe",
+            child_exe_names=("calculatorapp.exe",),
+            child_aumids=("microsoft.windowscalculator_8wekyb3d8bbwe!app",),
+            child_package_families=("microsoft.windowscalculator_8wekyb3d8bbwe",),
+            is_minimized=True,
+        )
+        settings_frame = WindowInfo(
+            902, 4000, "Settings", "ApplicationFrameWindow",
+            r"C:\Windows\System32\ApplicationFrameHost.exe", "applicationframehost.exe",
+            child_exe_names=("systemsettings.exe",),
+            child_aumids=("windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel",),
+            child_package_families=("windows.immersivecontrolpanel_cw5n1h2txyewy",),
+        )
+        tet_win = WindowInfo(903, 5555, "Tet", "Qt672QWindow", r"C:\Python314\python.exe", "python.exe")
+
+        events: list[tuple[str, int, int]] = []
+        ctrl = WindowController(
+            window_enumerator=lambda: [calc_frame, settings_frame, tet_win],
+            show_window_fn=lambda hwnd, cmd: (events.append(("show", hwnd, cmd)) or True),
+            focus_window_fn=lambda hwnd: (events.append(("focus", hwnd, 0)) or (True, None)),
+            foreground_window_fn=lambda: 100,
+            current_pid_fn=lambda: 5555,
+        )
+
+        # Switch to minimized UWP Calculator restores & focuses ONLY Calculator frame 901 (not Settings 902)
+        res = ctrl.perform_action_for_entries((calc_entry,), action="switch", query_label="calculator")
+        self.assertEqual(res.status, "switched")
+        self.assertEqual(events, [("show", 901, SW_RESTORE), ("focus", 901, 0)])
+
+        # Protected windows blocked across minimize/maximize/restore/switch
+        for act in ("minimize", "maximize", "restore", "switch"):
+            self.assertEqual(ctrl.perform_action_for_entries((settings_entry,), action=act, query_label="settings").status, "protected")
+            self.assertEqual(ctrl.perform_action_for_entries((tet_entry,), action=act, query_label="tet").status, "protected")
+
+        # ShowWindowAsync failure or OSError handled safely
+        err_ctrl = WindowController(
+            window_enumerator=lambda: [calc_frame],
+            show_window_fn=lambda *_a: (_ for _ in ()).throw(OSError("Access is denied")),
+            current_pid_fn=lambda: 5555,
+        )
+        err_res = err_ctrl.perform_action_for_entries((calc_entry,), action="maximize", query_label="calculator")
+        self.assertEqual(err_res.status, "error")
+        self.assertIn("Access is denied", err_res.error or "")
 
 
 if __name__ == "__main__":

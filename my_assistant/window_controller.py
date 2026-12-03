@@ -1,10 +1,11 @@
-"""Safe Windows window inspection and graceful WM_CLOSE controller.
+"""Safe Windows window inspection, state control, foreground switching, and WM_CLOSE.
 
-All window identification and closing uses Win32 APIs (EnumWindows,
-IsWindowVisible, GetWindowThreadProcessId, QueryFullProcessImageNameW,
-GetPackageFullName, GetApplicationUserModelId, DwmGetWindowAttribute, and
-PostMessageW(WM_CLOSE)). Forceful termination (TerminateProcess / taskkill /F)
-is never used.
+All window identification and control uses Win32 APIs (EnumWindows,
+IsWindowVisible, IsIconic, IsZoomed, IsWindow, GetWindowThreadProcessId,
+QueryFullProcessImageNameW, GetPackageFullName, GetApplicationUserModelId,
+DwmGetWindowAttribute, ShowWindowAsync, SetForegroundWindow, BringWindowToTop,
+AttachThreadInput, and PostMessageW(WM_CLOSE)). Forceful process termination
+and keyboard/mouse synthesis are never used.
 """
 
 from __future__ import annotations
@@ -20,11 +21,31 @@ from app_discovery import CatalogEntry, SHELL_INTERPRETER_NAMES, normalize_alias
 
 
 WM_CLOSE = 0x0010
+SW_MAXIMIZE = 3
+SW_MINIMIZE = 6
+SW_SHOWMINNOACTIVE = 7
+SW_RESTORE = 9
+
 GW_OWNER = 4
 GWL_EXSTYLE = -20
 WS_EX_TOOLWINDOW = 0x00000080
 DWMWA_CLOAKED = 14
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+WindowAction = Literal["close", "minimize", "maximize", "restore", "switch"]
+WindowActionStatus = Literal[
+    "closed",
+    "minimized",
+    "maximized",
+    "restored",
+    "switched",
+    "already_in_state",
+    "already_active",
+    "not_open",
+    "ambiguous",
+    "protected",
+    "error",
+]
 
 GENERIC_HOST_EXE_NAMES: frozenset[str] = frozenset(
     {
@@ -34,7 +55,7 @@ GENERIC_HOST_EXE_NAMES: frozenset[str] = frozenset(
     }
 )
 
-# Critical OS, shell, runtime, and script-interpreter binaries that must never be closed via voice.
+# Critical OS, shell, runtime, and script-interpreter binaries that must never be controlled/closed via voice.
 PROTECTED_PROCESS_NAMES: frozenset[str] = frozenset(
     {
         *SHELL_INTERPRETER_NAMES,
@@ -93,17 +114,29 @@ class WindowInfo:
     child_exe_names: tuple[str, ...] = ()
     child_aumids: tuple[str, ...] = ()
     child_package_families: tuple[str, ...] = ()
+    is_minimized: bool = False
+    is_maximized: bool = False
 
 
 @dataclass(frozen=True)
-class CloseResult:
-    """Result of attempting to gracefully close a matched application."""
+class WindowActionResult:
+    """Result of inspecting open windows and safely applying one window action."""
 
-    status: Literal["closed", "not_open", "ambiguous", "protected", "error"]
+    status: WindowActionStatus
     matched_windows: tuple[WindowInfo, ...]
-    closed_window: WindowInfo | None
+    target_window: WindowInfo | None
     message: str
     error: str | None = None
+    action: WindowAction = "close"
+
+    @property
+    def closed_window(self) -> WindowInfo | None:
+        """Backward-compatible accessor retained from Step 2B."""
+        return self.target_window if self.action == "close" else None
+
+
+# Backward-compatible type alias retained for callers importing CloseResult.
+CloseResult = WindowActionResult
 
 
 def package_family_from_full_name(package_full_name: str) -> str:
@@ -215,6 +248,14 @@ def enumerate_top_level_windows() -> list[WindowInfo]:
     is_visible.argtypes = [wintypes.HWND]
     is_visible.restype = wintypes.BOOL
 
+    is_iconic = user32.IsIconic
+    is_iconic.argtypes = [wintypes.HWND]
+    is_iconic.restype = wintypes.BOOL
+
+    is_zoomed = user32.IsZoomed
+    is_zoomed.argtypes = [wintypes.HWND]
+    is_zoomed.restype = wintypes.BOOL
+
     get_owner = user32.GetWindow
     get_owner.argtypes = [wintypes.HWND, wintypes.UINT]
     get_owner.restype = wintypes.HWND
@@ -324,6 +365,8 @@ def enumerate_top_level_windows() -> list[WindowInfo]:
                 child_exe_names=tuple(child_exes),
                 child_aumids=tuple(child_aumids),
                 child_package_families=tuple(child_families),
+                is_minimized=bool(is_iconic(hwnd_arg)),
+                is_maximized=bool(is_zoomed(hwnd_arg)),
             )
         )
         return True
@@ -343,8 +386,127 @@ def post_wm_close(hwnd: int) -> bool:
     return bool(post_msg(wintypes.HWND(hwnd), WM_CLOSE, 0, 0))
 
 
+def show_window_async(hwnd: int, cmd: int) -> bool:
+    """Request an asynchronous window state change without blocking the worker thread."""
+    user32 = getattr(getattr(ctypes, "windll", None), "user32", None)
+    if user32 is None:
+        return False
+    is_win = user32.IsWindow
+    is_win.argtypes = [wintypes.HWND]
+    is_win.restype = wintypes.BOOL
+    hwnd_arg = wintypes.HWND(hwnd)
+    if not is_win(hwnd_arg):
+        return False
+
+    sw_async = user32.ShowWindowAsync
+    sw_async.argtypes = [wintypes.HWND, ctypes.c_int]
+    sw_async.restype = wintypes.BOOL
+    return bool(sw_async(hwnd_arg, int(cmd)))
+
+
+def get_foreground_window() -> int:
+    """Return the current Win32 foreground HWND (or 0 if unavailable)."""
+    user32 = getattr(getattr(ctypes, "windll", None), "user32", None)
+    if user32 is None:
+        return 0
+    get_fg = user32.GetForegroundWindow
+    get_fg.argtypes = []
+    get_fg.restype = wintypes.HWND
+    return int(get_fg() or 0)
+
+
+def attempt_foreground_activation(
+    hwnd: int,
+    *,
+    is_window_fn: Callable[[int], bool],
+    get_foreground_fn: Callable[[], int],
+    set_foreground_fn: Callable[[int], bool],
+    bring_to_top_fn: Callable[[int], bool],
+    get_thread_id_fn: Callable[[int], int],
+    current_thread_id_fn: Callable[[], int],
+    attach_thread_input_fn: Callable[[int, int, bool], bool],
+) -> tuple[bool, str | None]:
+    """Activate `hwnd` in the foreground, using bounded AttachThreadInput only on lock."""
+    if not is_window_fn(hwnd):
+        return False, "Target window handle is no longer valid"
+
+    if get_foreground_fn() == hwnd:
+        return True, None
+
+    if set_foreground_fn(hwnd) and get_foreground_fn() == hwnd:
+        return True, None
+
+    fg_hwnd = get_foreground_fn()
+    fg_tid = get_thread_id_fn(fg_hwnd) if fg_hwnd else 0
+    cur_tid = current_thread_id_fn()
+
+    if fg_tid and cur_tid and fg_tid != cur_tid:
+        attached = bool(attach_thread_input_fn(cur_tid, fg_tid, True))
+        try:
+            set_foreground_fn(hwnd)
+            bring_to_top_fn(hwnd)
+        finally:
+            if attached:
+                attach_thread_input_fn(cur_tid, fg_tid, False)
+    else:
+        bring_to_top_fn(hwnd)
+
+    if get_foreground_fn() == hwnd:
+        return True, None
+
+    return (
+        False,
+        "Windows prevented foreground focus transfer (foreground lock or elevated window active)",
+    )
+
+
+def activate_window_foreground(hwnd: int) -> tuple[bool, str | None]:
+    """Bring a top-level Win32/UWP frame window to the foreground safely."""
+    user32 = getattr(getattr(ctypes, "windll", None), "user32", None)
+    kernel32 = getattr(getattr(ctypes, "windll", None), "kernel32", None)
+    if user32 is None or kernel32 is None:
+        return False, "Win32 user32/kernel32 unavailable"
+
+    is_win = user32.IsWindow
+    is_win.argtypes = [wintypes.HWND]
+    is_win.restype = wintypes.BOOL
+
+    set_fg = user32.SetForegroundWindow
+    set_fg.argtypes = [wintypes.HWND]
+    set_fg.restype = wintypes.BOOL
+
+    bring_top = user32.BringWindowToTop
+    bring_top.argtypes = [wintypes.HWND]
+    bring_top.restype = wintypes.BOOL
+
+    get_tid_pid = user32.GetWindowThreadProcessId
+    get_tid_pid.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    get_tid_pid.restype = wintypes.DWORD
+
+    attach = user32.AttachThreadInput
+    attach.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+    attach.restype = wintypes.BOOL
+
+    cur_tid_fn = kernel32.GetCurrentThreadId
+    cur_tid_fn.argtypes = []
+    cur_tid_fn.restype = wintypes.DWORD
+
+    return attempt_foreground_activation(
+        hwnd,
+        is_window_fn=lambda h: bool(is_win(wintypes.HWND(h))),
+        get_foreground_fn=get_foreground_window,
+        set_foreground_fn=lambda h: bool(set_fg(wintypes.HWND(h))),
+        bring_to_top_fn=lambda h: bool(bring_top(wintypes.HWND(h))),
+        get_thread_id_fn=lambda h: int(get_tid_pid(wintypes.HWND(h), None)),
+        current_thread_id_fn=lambda: int(cur_tid_fn()),
+        attach_thread_input_fn=lambda id_attach, id_to, f_attach: bool(
+            attach(wintypes.DWORD(id_attach), wintypes.DWORD(id_to), wintypes.BOOL(f_attach))
+        ),
+    )
+
+
 def is_protected_window(win: WindowInfo, current_pid: int) -> bool:
-    """Return True if closing this window could affect Tet itself or critical OS shells."""
+    """Return True if controlling this window could affect Tet itself or critical OS shells."""
     if win.pid == current_pid:
         return True
     if win.class_name in PROTECTED_WINDOW_CLASSES:
@@ -352,7 +514,6 @@ def is_protected_window(win: WindowInfo, current_pid: int) -> bool:
 
     low_exe = win.exe_name.lower()
     if low_exe == "applicationframehost.exe":
-        # Safe to close a hosted packaged app window only when it hosts a non-protected child app.
         if not (win.child_aumids or win.child_package_families or win.child_exe_names):
             return True
         for child_exe in win.child_exe_names:
@@ -366,8 +527,8 @@ def is_protected_window(win: WindowInfo, current_pid: int) -> bool:
     return False
 
 
-def _is_entry_protected_for_close(entry: CatalogEntry) -> bool:
-    """Prevent closing OS shell utilities, interpreters, or protected targets."""
+def _is_entry_protected_for_window_action(entry: CatalogEntry) -> bool:
+    """Prevent controlling OS shell utilities, interpreters, or protected targets."""
     if entry.executable_path is not None:
         if entry.executable_path.name.lower() in PROTECTED_PROCESS_NAMES:
             return True
@@ -377,6 +538,10 @@ def _is_entry_protected_for_close(entry: CatalogEntry) -> bool:
     if entry.aumid and entry.aumid.lower().startswith("microsoft.windows.explorer"):
         return True
     return False
+
+
+# Backward-compatible helper name retained for internal imports.
+_is_entry_protected_for_close = _is_entry_protected_for_window_action
 
 
 def _entry_identity_signals(
@@ -429,7 +594,7 @@ def _window_matches_entry(win: WindowInfo, entry: CatalogEntry) -> bool:
     """Determine cleanly whether a visible window belongs to `entry`."""
     aumids, families, exe_paths, exe_names = _entry_identity_signals(entry)
 
-    # 1. Exact packaged AUMID or PackageFamilyName match (handles Store apps & UWP ApplicationFrameHost).
+    # 1. Exact packaged AUMID or PackageFamilyName match (Store apps & ApplicationFrameHost).
     if win.aumid and win.aumid.lower() in aumids:
         return True
     if win.package_family_name and win.package_family_name.lower() in families:
@@ -462,53 +627,65 @@ def format_window_label(win: WindowInfo) -> str:
 
 
 class WindowController:
-    """Graceful WM_CLOSE window manager backed by injectable Win32 APIs."""
+    """Safe Win32/UWP window manager backed by injectable Win32 APIs."""
 
     def __init__(
         self,
         *,
         window_enumerator: Callable[[], Iterable[WindowInfo]] | None = None,
         post_close_fn: Callable[[int], bool] | None = None,
+        show_window_fn: Callable[[int, int], bool] | None = None,
+        focus_window_fn: Callable[[int], tuple[bool, str | None]] | None = None,
+        foreground_window_fn: Callable[[], int] | None = None,
         current_pid_fn: Callable[[], int] | None = None,
     ):
         self._enumerate_windows = window_enumerator or enumerate_top_level_windows
         self._post_close = post_close_fn or post_wm_close
+        self._show_window = show_window_fn or show_window_async
+        self._focus_window = focus_window_fn or activate_window_foreground
+        self._get_foreground_window = foreground_window_fn or get_foreground_window
         self._current_pid_fn = current_pid_fn or os.getpid
 
-    def close_for_entries(
+    def perform_action_for_entries(
         self,
         entries: Sequence[CatalogEntry],
         *,
+        action: WindowAction,
         query_label: str,
-    ) -> CloseResult:
-        """Identify matching open windows safely and post WM_CLOSE when unambiguous."""
+    ) -> WindowActionResult:
+        """Inspect matching open windows safely and apply `action` when unambiguous."""
         if not entries:
-            return CloseResult(
+            return WindowActionResult(
                 status="not_open",
                 matched_windows=(),
-                closed_window=None,
+                target_window=None,
                 message=f"No application target found for '{query_label}'.",
+                action=action,
             )
 
-        if any(_is_entry_protected_for_close(e) for e in entries):
-            return CloseResult(
+        display_label = entries[0].display_name
+        if any(_is_entry_protected_for_window_action(e) for e in entries):
+            verb_word = "Closing" if action == "close" else "Controlling"
+            return WindowActionResult(
                 status="protected",
                 matched_windows=(),
-                closed_window=None,
-                message=f"Closing '{entries[0].display_name}' is restricted for system safety.",
+                target_window=None,
+                message=f"{verb_word} '{display_label}' is restricted for system safety.",
                 error="Protected application or system process",
+                action=action,
             )
 
         current_pid = self._current_pid_fn()
         try:
             all_windows = list(self._enumerate_windows())
         except OSError as exc:
-            return CloseResult(
+            return WindowActionResult(
                 status="error",
                 matched_windows=(),
-                closed_window=None,
+                target_window=None,
                 message=f"Unable to inspect open windows: {exc}",
                 error=str(exc),
+                action=action,
             )
 
         matched: list[WindowInfo] = []
@@ -526,60 +703,260 @@ class WindowController:
                 matched.append(win)
 
         if protected_hit and not matched:
-            return CloseResult(
+            return WindowActionResult(
                 status="protected",
                 matched_windows=(),
-                closed_window=None,
-                message=f"Refused to close protected system or Tet window for '{entries[0].display_name}'.",
+                target_window=None,
+                message=f"Refused to {action} protected system or Tet window for '{display_label}'.",
                 error="Protected window",
+                action=action,
             )
 
-        display_label = entries[0].display_name
         if not matched:
-            return CloseResult(
+            return WindowActionResult(
                 status="not_open",
                 matched_windows=(),
-                closed_window=None,
+                target_window=None,
                 message=f"{display_label} is not currently open.",
+                action=action,
             )
 
         if len(matched) > 1:
             labels = "; ".join(format_window_label(w) for w in matched)
-            return CloseResult(
+            return WindowActionResult(
                 status="ambiguous",
                 matched_windows=tuple(matched),
-                closed_window=None,
+                target_window=None,
                 message=(
                     f"Multiple open windows match '{display_label}': {labels}. "
-                    "Please specify which window you want to close."
+                    f"Please specify which window you want to {action}."
                 ),
                 error="Multiple matching windows",
+                action=action,
             )
 
         target_win = matched[0]
+        if action == "close":
+            return self._execute_close_window(target_win, display_label)
+        if action == "minimize":
+            return self._execute_minimize_window(target_win, display_label)
+        if action == "maximize":
+            return self._execute_maximize_window(target_win, display_label)
+        if action == "restore":
+            return self._execute_restore_window(target_win, display_label)
+        if action == "switch":
+            return self._execute_switch_window(target_win, display_label)
+
+        return WindowActionResult(
+            status="error",
+            matched_windows=(target_win,),
+            target_window=None,
+            message=f"Unsupported window action: {action}",
+            error="Unsupported window action",
+            action=action,
+        )
+
+    def close_for_entries(
+        self,
+        entries: Sequence[CatalogEntry],
+        *,
+        query_label: str,
+    ) -> WindowActionResult:
+        """Backward-compatible wrapper performing graceful WM_CLOSE."""
+        return self.perform_action_for_entries(entries, action="close", query_label=query_label)
+
+    def _execute_close_window(self, win: WindowInfo, display_label: str) -> WindowActionResult:
         try:
-            ok = self._post_close(target_win.hwnd)
+            ok = self._post_close(win.hwnd)
         except OSError as exc:
-            return CloseResult(
+            return WindowActionResult(
                 status="error",
-                matched_windows=(target_win,),
-                closed_window=None,
+                matched_windows=(win,),
+                target_window=None,
                 message=f"Failed to send close request to {display_label}: {exc}",
                 error=str(exc),
+                action="close",
             )
 
         if not ok:
-            return CloseResult(
+            return WindowActionResult(
                 status="error",
-                matched_windows=(target_win,),
-                closed_window=None,
-                message=f"Windows could not close {display_label} ({target_win.title}).",
+                matched_windows=(win,),
+                target_window=None,
+                message=f"Windows could not close {display_label} ({win.title}).",
                 error="WM_CLOSE rejected or window handle invalid",
+                action="close",
             )
 
-        return CloseResult(
+        return WindowActionResult(
             status="closed",
-            matched_windows=(target_win,),
-            closed_window=target_win,
-            message=f"Closing {display_label} ({target_win.title}).",
+            matched_windows=(win,),
+            target_window=win,
+            message=f"Closing {display_label} ({win.title}).",
+            action="close",
+        )
+
+    def _execute_minimize_window(self, win: WindowInfo, display_label: str) -> WindowActionResult:
+        if win.is_minimized:
+            return WindowActionResult(
+                status="already_in_state",
+                matched_windows=(win,),
+                target_window=win,
+                message=f"{display_label} ({win.title}) is already minimized.",
+                action="minimize",
+            )
+
+        try:
+            fg_hwnd = self._get_foreground_window()
+        except OSError:
+            fg_hwnd = 0
+        # Use SW_MINIMIZE when active so desktop focus passes cleanly; avoid focus disruption when already background.
+        cmd = SW_MINIMIZE if fg_hwnd == win.hwnd else SW_SHOWMINNOACTIVE
+        return self._apply_show_command(
+            win,
+            cmd,
+            action="minimize",
+            success_status="minimized",
+            success_verb="Minimized",
+            display_label=display_label,
+        )
+
+    def _execute_maximize_window(self, win: WindowInfo, display_label: str) -> WindowActionResult:
+        if win.is_maximized and not win.is_minimized:
+            return WindowActionResult(
+                status="already_in_state",
+                matched_windows=(win,),
+                target_window=win,
+                message=f"{display_label} ({win.title}) is already maximized.",
+                action="maximize",
+            )
+
+        return self._apply_show_command(
+            win,
+            SW_MAXIMIZE,
+            action="maximize",
+            success_status="maximized",
+            success_verb="Maximized",
+            display_label=display_label,
+        )
+
+    def _execute_restore_window(self, win: WindowInfo, display_label: str) -> WindowActionResult:
+        if not win.is_minimized and not win.is_maximized:
+            return WindowActionResult(
+                status="already_in_state",
+                matched_windows=(win,),
+                target_window=win,
+                message=f"{display_label} ({win.title}) is already in its restored state.",
+                action="restore",
+            )
+
+        return self._apply_show_command(
+            win,
+            SW_RESTORE,
+            action="restore",
+            success_status="restored",
+            success_verb="Restored",
+            display_label=display_label,
+        )
+
+    def _execute_switch_window(self, win: WindowInfo, display_label: str) -> WindowActionResult:
+        # Restore minimized window before foreground activation; never un-maximize an already-maximized window.
+        if win.is_minimized:
+            restore_res = self._apply_show_command(
+                win,
+                SW_RESTORE,
+                action="switch",
+                success_status="switched",
+                success_verb="Restored",
+                display_label=display_label,
+            )
+            if restore_res.status == "error":
+                return restore_res
+        else:
+            try:
+                if self._get_foreground_window() == win.hwnd:
+                    return WindowActionResult(
+                        status="already_active",
+                        matched_windows=(win,),
+                        target_window=win,
+                        message=f"{display_label} ({win.title}) is already the active window.",
+                        action="switch",
+                    )
+            except OSError:
+                pass
+
+        try:
+            focus_result = self._focus_window(win.hwnd)
+        except OSError as exc:
+            return WindowActionResult(
+                status="error",
+                matched_windows=(win,),
+                target_window=None,
+                message=f"Could not switch to {display_label}: {exc}",
+                error=str(exc),
+                action="switch",
+            )
+
+        if isinstance(focus_result, tuple):
+            ok, err_detail = focus_result
+        else:
+            ok, err_detail = bool(focus_result), None
+
+        if not ok:
+            reason = err_detail or "Foreground activation prevented by Windows"
+            return WindowActionResult(
+                status="error",
+                matched_windows=(win,),
+                target_window=None,
+                message=f"Could not switch to {display_label} ({win.title}): {reason}.",
+                error=reason,
+                action="switch",
+            )
+
+        return WindowActionResult(
+            status="switched",
+            matched_windows=(win,),
+            target_window=win,
+            message=f"Switched to {display_label} ({win.title}).",
+            action="switch",
+        )
+
+    def _apply_show_command(
+        self,
+        win: WindowInfo,
+        cmd: int,
+        *,
+        action: WindowAction,
+        success_status: WindowActionStatus,
+        success_verb: str,
+        display_label: str,
+    ) -> WindowActionResult:
+        try:
+            ok = self._show_window(win.hwnd, cmd)
+        except OSError as exc:
+            return WindowActionResult(
+                status="error",
+                matched_windows=(win,),
+                target_window=None,
+                message=f"Failed to {action} {display_label}: {exc}",
+                error=str(exc),
+                action=action,
+            )
+
+        if not ok:
+            return WindowActionResult(
+                status="error",
+                matched_windows=(win,),
+                target_window=None,
+                message=f"Windows could not {action} {display_label} ({win.title}).",
+                error=f"ShowWindowAsync({cmd}) rejected or window handle invalid",
+                action=action,
+            )
+
+        return WindowActionResult(
+            status=success_status,
+            matched_windows=(win,),
+            target_window=win,
+            message=f"{success_verb} {display_label} ({win.title}).",
+            action=action,
         )
