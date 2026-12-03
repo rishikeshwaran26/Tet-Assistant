@@ -83,11 +83,12 @@ class TetAssistant:
         self.ui.quit_requested.connect(self.stop)
         self._set_state("LOADING")
 
-    def _set_state(self, new_state: str):
+    def _set_state(self, new_state: str, reset_listening_timer: bool = True):
         with self._state_lock:
             self.state = new_state
             if new_state == "LISTENING":
-                self._listening_started_at = time.monotonic()
+                if reset_listening_timer or self._listening_started_at is None:
+                    self._listening_started_at = time.monotonic()
             elif new_state == "IDLE":
                 self._listening_started_at = None
         self.signals.state_changed.emit(new_state)
@@ -215,9 +216,10 @@ class TetAssistant:
                     print(f"[COMMAND ERROR] {result.message}", file=sys.stderr, flush=True)
                 else:
                     print(f"[COMMAND] {result.message}", flush=True)
+                self._set_state("IDLE")
             else:
-                print("Listening session ended (no intelligible speech).", flush=True)
-            self._set_state("IDLE")
+                print("No intelligible speech heard; still listening.", flush=True)
+                self._set_state("LISTENING", reset_listening_timer=False)
             return
 
         if current_state not in ("IDLE", "ACTIVATING"):

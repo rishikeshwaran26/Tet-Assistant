@@ -201,6 +201,53 @@ class TetAssistantCommandIntegrationTests(unittest.TestCase):
         self.assertEqual(len(popen_calls), 1)
         assistant.stop()
 
+    def test_empty_segment_keeps_listening_and_preserves_timeout_clock(self):
+        popen_calls = []
+
+        def fake_popen(args, **kwargs):
+            popen_calls.append((args, kwargs))
+            return object()
+
+        fake_ui = _FakeUI()
+        assistant = TetAssistant(
+            ui=fake_ui,
+            hotkey_monitor=_FakeHotkeyMonitor(),
+            command_executor=CommandExecutor(popen_fn=fake_popen),
+        )
+        assistant._set_state("LISTENING")
+        initial_started_at = assistant._listening_started_at
+        self.assertIsNotNone(initial_started_at)
+
+        transcripts = iter(["", "Open Notepad.", "What time is it?"])
+        assistant.transcribe_audio = lambda _audio, initial_prompt=None: next(transcripts)
+
+        # 1. Empty / unintelligible segment keeps Tet in LISTENING without resetting timer
+        seg1 = SpeechSegment(1, np.zeros(1600, dtype=np.float32), 2, 0.002, 0.1)
+        assistant.process_segment(seg1)
+        self.assertEqual(assistant.state, "LISTENING")
+        self.assertEqual(assistant._listening_started_at, initial_started_at)
+        self.assertEqual(len(popen_calls), 0)
+        self.assertEqual(fake_ui.states[-2:], ["THINKING", "LISTENING"])
+
+        # Replaying same empty segment_id is ignored cleanly
+        assistant.process_segment(seg1)
+        self.assertEqual(assistant.state, "LISTENING")
+
+        # 2. Next valid command executes once and returns to IDLE
+        seg2 = SpeechSegment(2, np.zeros(1600, dtype=np.float32), 4, 0.1, 0.1)
+        assistant.process_segment(seg2)
+        self.assertEqual(assistant.state, "IDLE")
+        self.assertEqual(len(popen_calls), 1)
+        self.assertIn("notepad.exe", popen_calls[0][0][0].lower())
+
+        # 3. Unsupported command in LISTENING still rejects and returns to IDLE
+        assistant._set_state("LISTENING")
+        seg3 = SpeechSegment(3, np.zeros(1600, dtype=np.float32), 4, 0.1, 0.1)
+        assistant.process_segment(seg3)
+        self.assertEqual(assistant.state, "IDLE")
+        self.assertEqual(len(popen_calls), 1)
+        assistant.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

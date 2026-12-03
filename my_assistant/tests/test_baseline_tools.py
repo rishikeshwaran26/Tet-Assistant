@@ -217,7 +217,8 @@ class BaselineToolsTests(unittest.TestCase):
 
         transcribe_utterance(_SpyModel(), med_speech, initial_prompt=COMMAND_INITIAL_PROMPT)
         self.assertEqual(captured_kwargs["temperature"], DEFAULT_TEMPERATURE)
-        self.assertEqual(captured_kwargs["no_repeat_ngram_size"], DEFAULT_NO_REPEAT_NGRAM_SIZE)
+        self.assertEqual(DEFAULT_NO_REPEAT_NGRAM_SIZE, 2)
+        self.assertEqual(captured_kwargs["no_repeat_ngram_size"], 2)
         self.assertTrue(captured_kwargs["vad_filter"])
         self.assertFalse(captured_kwargs["condition_on_previous_text"])
         self.assertEqual(captured_kwargs["initial_prompt"], COMMAND_INITIAL_PROMPT)

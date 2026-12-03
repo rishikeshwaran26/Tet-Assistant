@@ -25,6 +25,9 @@ Tet is a Windows desktop voice assistant prototype built with Python, PySide6, F
   - Added bounded utterance-level peak normalization (`target_peak=0.5`, `max_gain=8.0`, `min_peak=0.015` so noise and ultra-faint frames remain unamplified) and deterministic decoding (`temperature=0.0`, `vad_filter=True`, `no_repeat_ngram_size=3`, command `initial_prompt="Open Chrome. Open Notepad. Open Calculator."`).
   - Exact command recognition on the 9 recorded command WAVs improved from `1/9 (11.1%)` to **`9/9 (100.0%)`** (`Open Notepad`: `3/3`, `Open Calculator`: `3/3`, `Open Chrome`: `3/3`).
   - Wake recognition remained **`5/6 (83.3%)`** and room-noise false triggers remained **`0/2`**.
+- **Phase 2 Reliability Step 1 (`my_assistant/whisper_loader.py`, `my_assistant/tet.py`):**
+  - Reduced `DEFAULT_NO_REPEAT_NGRAM_SIZE` from `3` to `2` to prevent 2-token command repetitions (`"Open Chrome. Open Chrome"`, `"Open Calculator. Open Calculator"`), achieving **`9/9` clean** and **`9/9` noisy-tail** command accuracy while maintaining **`5/6` (`83.3%`)** wake recognition and **`0/2`** room-noise false triggers.
+  - Updated `TetAssistant.process_segment()` and `_set_state(..., reset_listening_timer=False)` so empty/unintelligible speech segments during `LISTENING` keep listening until the existing 15-second timeout instead of returning prematurely to `IDLE` (**`14/14`** unit tests passing).
 
 ## Project Structure
 
