@@ -21,6 +21,10 @@ from app_discovery import (
     validate_exe_path,
     validate_shortcut_arguments,
 )
+from window_controller import (
+    WindowController,
+    format_window_label,
+)
 
 
 SHELL_METACHAR_PATTERN = re.compile(r"[&|;$`<>{}()\\/=\[\]*~]")
@@ -42,6 +46,7 @@ TRAILING_FILLERS = (
 )
 
 SUPPORTED_LAUNCH_VERBS: tuple[str, ...] = ("open", "launch", "start", "run")
+SUPPORTED_CLOSE_VERBS: tuple[str, ...] = ("close", "exit")
 
 _CORE_COMMAND_NAMES: dict[str, str] = {
     "google chrome": "chrome",
@@ -75,6 +80,7 @@ class CommandResult:
     ambiguous: bool = False
     candidates: tuple[str, ...] = ()
     launch_method: str | None = None
+    action: str = "launch"
 
 
 def build_default_targets() -> tuple[AppTarget, ...]:
@@ -146,7 +152,7 @@ def normalize_command_text(text: str) -> str:
 
 
 def parse_launch_command(raw_text: str) -> tuple[str | None, str, str]:
-    """Normalize text and extract `(verb, query_text, full_normalized)` if valid."""
+    """Normalize text and extract `(verb, query_text, full_normalized)` if launch verb valid."""
     normalized = normalize_command_text(raw_text)
     if not normalized:
         return None, "", ""
@@ -156,6 +162,32 @@ def parse_launch_command(raw_text: str) -> tuple[str | None, str, str]:
         return None, "", normalized
 
     return words[0], " ".join(words[1:]), normalized
+
+
+def parse_close_command(raw_text: str) -> tuple[str | None, str, str]:
+    """Normalize text and extract `(verb, query_text, full_normalized)` if close verb valid."""
+    normalized = normalize_command_text(raw_text)
+    if not normalized:
+        return None, "", ""
+
+    words = normalized.split()
+    if len(words) < 2 or words[0] not in SUPPORTED_CLOSE_VERBS:
+        return None, "", normalized
+
+    return words[0], " ".join(words[1:]), normalized
+
+
+def parse_voice_command(raw_text: str) -> tuple[str | None, str | None, str, str]:
+    """Extract `(action, verb, query_text, normalized)` for launch or close commands."""
+    verb, query, normalized = parse_launch_command(raw_text)
+    if verb is not None:
+        return "launch", verb, query, normalized
+
+    c_verb, c_query, _ = parse_close_command(raw_text)
+    if c_verb is not None:
+        return "close", c_verb, c_query, normalized
+
+    return None, None, "", normalized
 
 
 def _format_candidate_label(entry: CatalogEntry) -> str:
@@ -261,7 +293,7 @@ def validate_catalog_entry_for_launch(
 
 
 class CommandExecutor:
-    """Safe allowlisted and discovered-catalog launcher (subprocess.Popen shell=False + COM AUMID)."""
+    """Safe allowlisted and discovered-catalog launcher/closer."""
 
     def __init__(
         self,
@@ -273,11 +305,13 @@ class CommandExecutor:
         catalog_provider: Callable[[], AppCatalog] | None = None,
         aumid_activator_fn: Callable[[str, str | None], int] | None = None,
         file_exists_fn: Callable[[Path], bool] | None = None,
+        window_controller: WindowController | None = None,
     ):
         self._popen = popen_fn or subprocess.Popen
         self._which = which_fn or shutil.which
         self._file_exists_fn = file_exists_fn
         self._aumid_activator = aumid_activator_fn or activate_aumid
+        self._window_controller = window_controller or WindowController()
         self._catalog_lock = threading.Lock()
         self._catalog: AppCatalog | None = None
         self._compact_index: dict[str, tuple[CatalogEntry, ...]] = {}
@@ -395,12 +429,12 @@ class CommandExecutor:
         return CatalogLookupResult("not_found", query, None, ())
 
     def execute(self, raw_text: str) -> CommandResult:
-        """Normalize, match against allowlist/catalog, validate, and safely launch an application."""
+        """Normalize, match against allowlist/catalog, validate, and safely launch or close an app."""
         if not self._use_catalog:
             return self._execute_legacy_targets(raw_text)
 
-        verb, query, normalized = parse_launch_command(raw_text)
-        if verb is None or not query:
+        action, verb, query, normalized = parse_voice_command(raw_text)
+        if action is None or verb is None or not query:
             return CommandResult(
                 matched=False,
                 executed=False,
@@ -417,7 +451,11 @@ class CommandExecutor:
                 command_name=None,
                 normalized_text=normalized,
                 message=f"Unknown or unsupported command: {raw_text.strip()!r}",
+                action=action,
             )
+
+        if action == "close":
+            return self._execute_close(lookup, normalized)
 
         if lookup.status == "ambiguous":
             cand_labels = tuple(_format_candidate_label(c) for c in lookup.candidates)
@@ -434,6 +472,7 @@ class CommandExecutor:
                 error="Ambiguous application name",
                 ambiguous=True,
                 candidates=cand_labels,
+                action="launch",
             )
 
         entry = lookup.entry
@@ -508,6 +547,94 @@ class CommandExecutor:
             normalized_text=normalized,
             message=f"Opened {entry.display_name}.",
             launch_method="aumid",
+        )
+
+    def _execute_close(self, lookup: CatalogLookupResult, normalized: str) -> CommandResult:
+        """Gracefully close open window(s) matched via discovered catalog entries."""
+        candidates = lookup.candidates
+        if not candidates and lookup.entry is not None:
+            candidates = (lookup.entry,)
+
+        # If alias spans genuinely different app names, do not guess across unrelated apps.
+        distinct_names = {normalize_alias(c.display_name) for c in candidates}
+        if len(distinct_names) > 1:
+            cand_labels = tuple(_format_candidate_label(c) for c in candidates)
+            return CommandResult(
+                matched=True,
+                executed=False,
+                command_name=None,
+                normalized_text=normalized,
+                message=(
+                    f"Multiple applications match '{lookup.query}': {'; '.join(cand_labels)}. "
+                    "Please specify which application you want to close."
+                ),
+                error="Ambiguous application name",
+                ambiguous=True,
+                candidates=cand_labels,
+                action="close",
+            )
+
+        # Ensure close candidates pass catalog safety checks (no unsafe display names/interpreters)
+        for cand in candidates:
+            blocked_name = _is_blocked_display_name(cand.display_name)
+            if blocked_name is not None:
+                return CommandResult(
+                    matched=True,
+                    executed=False,
+                    command_name=_canonical_command_name(cand),
+                    normalized_text=normalized,
+                    message=f"Refused unsafe application entry '{cand.display_name}'.",
+                    error=f"Unsafe catalog entry: {blocked_name}",
+                    action="close",
+                )
+
+        cmd_name = _canonical_command_name(candidates[0])
+        close_res = self._window_controller.close_for_entries(candidates, query_label=lookup.query)
+
+        if close_res.status == "closed":
+            return CommandResult(
+                matched=True,
+                executed=True,
+                command_name=cmd_name,
+                normalized_text=normalized,
+                message=close_res.message,
+                launch_method="wm_close",
+                action="close",
+            )
+
+        if close_res.status == "ambiguous":
+            win_labels = tuple(format_window_label(w) for w in close_res.matched_windows)
+            return CommandResult(
+                matched=True,
+                executed=False,
+                command_name=cmd_name,
+                normalized_text=normalized,
+                message=close_res.message,
+                error=close_res.error,
+                ambiguous=True,
+                candidates=win_labels,
+                action="close",
+            )
+
+        if close_res.status == "not_open":
+            return CommandResult(
+                matched=True,
+                executed=False,
+                command_name=cmd_name,
+                normalized_text=normalized,
+                message=close_res.message,
+                error=None,
+                action="close",
+            )
+
+        return CommandResult(
+            matched=True,
+            executed=False,
+            command_name=cmd_name,
+            normalized_text=normalized,
+            message=close_res.message,
+            error=close_res.error,
+            action="close",
         )
 
     def _execute_legacy_targets(self, raw_text: str) -> CommandResult:

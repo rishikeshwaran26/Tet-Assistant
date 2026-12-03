@@ -1,0 +1,585 @@
+"""Safe Windows window inspection and graceful WM_CLOSE controller.
+
+All window identification and closing uses Win32 APIs (EnumWindows,
+IsWindowVisible, GetWindowThreadProcessId, QueryFullProcessImageNameW,
+GetPackageFullName, GetApplicationUserModelId, DwmGetWindowAttribute, and
+PostMessageW(WM_CLOSE)). Forceful termination (TerminateProcess / taskkill /F)
+is never used.
+"""
+
+from __future__ import annotations
+
+import ctypes
+from ctypes import wintypes
+from dataclasses import dataclass
+import os
+from pathlib import Path
+from typing import Callable, Iterable, Literal, Sequence
+
+from app_discovery import CatalogEntry, SHELL_INTERPRETER_NAMES, normalize_alias
+
+
+WM_CLOSE = 0x0010
+GW_OWNER = 4
+GWL_EXSTYLE = -20
+WS_EX_TOOLWINDOW = 0x00000080
+DWMWA_CLOAKED = 14
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+GENERIC_HOST_EXE_NAMES: frozenset[str] = frozenset(
+    {
+        "applicationframehost.exe",
+        "update.exe",
+        "rundll32.exe",
+    }
+)
+
+# Critical OS, shell, runtime, and script-interpreter binaries that must never be closed via voice.
+PROTECTED_PROCESS_NAMES: frozenset[str] = frozenset(
+    {
+        *SHELL_INTERPRETER_NAMES,
+        "applicationframehost.exe",
+        "conhost.exe",
+        "csrss.exe",
+        "ctfmon.exe",
+        "dwm.exe",
+        "explorer.exe",
+        "fontdrvhost.exe",
+        "lsass.exe",
+        "runtimebroker.exe",
+        "searchhost.exe",
+        "services.exe",
+        "shellexperiencehost.exe",
+        "sihost.exe",
+        "smss.exe",
+        "startmenuexperiencehost.exe",
+        "svchost.exe",
+        "systemsettings.exe",
+        "taskmgr.exe",
+        "wininit.exe",
+        "winlogon.exe",
+    }
+)
+
+PROTECTED_WINDOW_CLASSES: frozenset[str] = frozenset(
+    {
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+        "Progman",
+        "WorkerW",
+    }
+)
+
+# Companion packaged AUMIDs/families for Windows 11 inbox core aliases.
+CORE_COMPANION_AUMIDS: dict[str, tuple[str, ...]] = {
+    "notepad": ("microsoft.windowsnotepad_8wekyb3d8bbwe!app",),
+    "calculator": ("microsoft.windowscalculator_8wekyb3d8bbwe!app",),
+    "file explorer": (),
+}
+
+
+@dataclass(frozen=True)
+class WindowInfo:
+    """Metadata describing one visible top-level Windows application window."""
+
+    hwnd: int
+    pid: int
+    title: str
+    class_name: str
+    exe_path: str
+    exe_name: str
+    aumid: str = ""
+    package_family_name: str = ""
+    child_exe_names: tuple[str, ...] = ()
+    child_aumids: tuple[str, ...] = ()
+    child_package_families: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class CloseResult:
+    """Result of attempting to gracefully close a matched application."""
+
+    status: Literal["closed", "not_open", "ambiguous", "protected", "error"]
+    matched_windows: tuple[WindowInfo, ...]
+    closed_window: WindowInfo | None
+    message: str
+    error: str | None = None
+
+
+def package_family_from_full_name(package_full_name: str) -> str:
+    """Extract `<Name>_<PublisherId>` family name from a Windows PackageFullName."""
+    parts = (package_full_name or "").strip().split("_")
+    if len(parts) >= 2:
+        return f"{parts[0]}_{parts[-1]}".lower()
+    return ""
+
+
+def package_family_from_aumid(aumid: str) -> str:
+    """Extract lowercase PackageFamilyName from `<FamilyName>!<AppId>`."""
+    if "!" in (aumid or ""):
+        return aumid.split("!", 1)[0].strip().lower()
+    return ""
+
+
+def _read_process_identity(pid: int) -> tuple[str, str, str]:
+    """Return `(exe_path, aumid, package_family_name)` for a process ID cleanly."""
+    kernel32 = getattr(getattr(ctypes, "windll", None), "kernel32", None)
+    if kernel32 is None or pid <= 0:
+        return "", "", ""
+
+    open_process = kernel32.OpenProcess
+    open_process.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    open_process.restype = wintypes.HANDLE
+
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = [wintypes.HANDLE]
+    close_handle.restype = wintypes.BOOL
+
+    query_exe = kernel32.QueryFullProcessImageNameW
+    query_exe.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    query_exe.restype = wintypes.BOOL
+
+    handle = open_process(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return "", "", ""
+
+    exe_path = ""
+    aumid = ""
+    pkg_family = ""
+    try:
+        buf = ctypes.create_unicode_buffer(1024)
+        size = wintypes.DWORD(1024)
+        if query_exe(handle, 0, buf, ctypes.byref(size)):
+            exe_path = buf.value or ""
+
+        get_aumid = getattr(kernel32, "GetApplicationUserModelId", None)
+        if get_aumid is not None:
+            get_aumid.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.UINT), wintypes.LPWSTR]
+            get_aumid.restype = wintypes.LONG
+            asz = wintypes.UINT(260)
+            abuf = ctypes.create_unicode_buffer(260)
+            if get_aumid(handle, ctypes.byref(asz), abuf) == 0:
+                aumid = (abuf.value or "").strip()
+
+        get_pkg = getattr(kernel32, "GetPackageFullName", None)
+        if get_pkg is not None:
+            get_pkg.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.UINT), wintypes.LPWSTR]
+            get_pkg.restype = wintypes.LONG
+            psz = wintypes.UINT(260)
+            pbuf = ctypes.create_unicode_buffer(260)
+            if get_pkg(handle, ctypes.byref(psz), pbuf) == 0:
+                pkg_family = package_family_from_full_name(pbuf.value)
+
+        if not pkg_family and aumid:
+            pkg_family = package_family_from_aumid(aumid)
+    finally:
+        close_handle(handle)
+
+    return exe_path, aumid, pkg_family
+
+
+def _is_window_cloaked(hwnd: int) -> bool:
+    dwmapi = getattr(getattr(ctypes, "windll", None), "dwmapi", None)
+    if dwmapi is None:
+        return False
+    dwm_get = getattr(dwmapi, "DwmGetWindowAttribute", None)
+    if dwm_get is None:
+        return False
+    dwm_get.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+    dwm_get.restype = ctypes.HRESULT
+    cloaked = wintypes.DWORD(0)
+    try:
+        hr = dwm_get(wintypes.HWND(hwnd), DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked))
+        return hr == 0 and cloaked.value != 0
+    except OSError:
+        return False
+
+
+def enumerate_top_level_windows() -> list[WindowInfo]:
+    """Enumerate visible, uncloaked, unowned top-level application windows on Windows."""
+    user32 = getattr(getattr(ctypes, "windll", None), "user32", None)
+    if user32 is None:
+        return []
+
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    enum_windows = user32.EnumWindows
+    enum_windows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+    enum_windows.restype = wintypes.BOOL
+
+    enum_child = user32.EnumChildWindows
+    enum_child.argtypes = [wintypes.HWND, WNDENUMPROC, wintypes.LPARAM]
+    enum_child.restype = wintypes.BOOL
+
+    is_visible = user32.IsWindowVisible
+    is_visible.argtypes = [wintypes.HWND]
+    is_visible.restype = wintypes.BOOL
+
+    get_owner = user32.GetWindow
+    get_owner.argtypes = [wintypes.HWND, wintypes.UINT]
+    get_owner.restype = wintypes.HWND
+
+    get_len = user32.GetWindowTextLengthW
+    get_len.argtypes = [wintypes.HWND]
+    get_len.restype = ctypes.c_int
+
+    get_text = user32.GetWindowTextW
+    get_text.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    get_text.restype = ctypes.c_int
+
+    get_class = user32.GetClassNameW
+    get_class.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    get_class.restype = ctypes.c_int
+
+    get_long_ptr = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+    get_long_ptr.argtypes = [wintypes.HWND, ctypes.c_int]
+    get_long_ptr.restype = ctypes.c_ssize_t
+
+    get_tid_pid = user32.GetWindowThreadProcessId
+    get_tid_pid.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    get_tid_pid.restype = wintypes.DWORD
+
+    proc_cache: dict[int, tuple[str, str, str]] = {}
+
+    def cached_identity(proc_id: int) -> tuple[str, str, str]:
+        if proc_id not in proc_cache:
+            proc_cache[proc_id] = _read_process_identity(proc_id)
+        return proc_cache[proc_id]
+
+    windows: list[WindowInfo] = []
+
+    def _on_window(hwnd_val: int, _lparam: int) -> bool:
+        hwnd_arg = wintypes.HWND(hwnd_val)
+        if not is_visible(hwnd_arg):
+            return True
+        if get_owner(hwnd_arg, GW_OWNER):
+            return True
+        ex_style = int(get_long_ptr(hwnd_arg, GWL_EXSTYLE))
+        if ex_style & WS_EX_TOOLWINDOW:
+            return True
+
+        title_len = get_len(hwnd_arg)
+        if title_len <= 0:
+            return True
+        title_buf = ctypes.create_unicode_buffer(title_len + 1)
+        get_text(hwnd_arg, title_buf, title_len + 1)
+        title = title_buf.value.strip()
+        if not title:
+            return True
+
+        cls_buf = ctypes.create_unicode_buffer(256)
+        get_class(hwnd_arg, cls_buf, 256)
+        cls_name = cls_buf.value.strip()
+        if cls_name in PROTECTED_WINDOW_CLASSES:
+            return True
+
+        if _is_window_cloaked(hwnd_val):
+            return True
+
+        pid = wintypes.DWORD(0)
+        get_tid_pid(hwnd_arg, ctypes.byref(pid))
+        pid_int = int(pid.value)
+        if pid_int <= 0:
+            return True
+
+        exe_path, aumid, pkg_family = cached_identity(pid_int)
+        exe_name = os.path.basename(exe_path).lower() if exe_path else ""
+
+        child_exes: list[str] = []
+        child_aumids: list[str] = []
+        child_families: list[str] = []
+
+        if exe_name == "applicationframehost.exe":
+            seen_child_pids: set[int] = set()
+
+            def _on_child(chwnd_val: int, _clparam: int) -> bool:
+                cpid = wintypes.DWORD(0)
+                get_tid_pid(wintypes.HWND(chwnd_val), ctypes.byref(cpid))
+                cpid_int = int(cpid.value)
+                if cpid_int <= 0 or cpid_int == pid_int or cpid_int in seen_child_pids:
+                    return True
+                seen_child_pids.add(cpid_int)
+                cexe, caumid, cfamily = cached_identity(cpid_int)
+                cname = os.path.basename(cexe).lower() if cexe else ""
+                if cname and cname not in child_exes:
+                    child_exes.append(cname)
+                if caumid and caumid.lower() not in child_aumids:
+                    child_aumids.append(caumid.lower())
+                if cfamily and cfamily.lower() not in child_families:
+                    child_families.append(cfamily.lower())
+                return True
+
+            enum_child(hwnd_arg, WNDENUMPROC(_on_child), 0)
+
+        windows.append(
+            WindowInfo(
+                hwnd=int(hwnd_val),
+                pid=pid_int,
+                title=title,
+                class_name=cls_name,
+                exe_path=exe_path,
+                exe_name=exe_name,
+                aumid=aumid.lower(),
+                package_family_name=pkg_family.lower(),
+                child_exe_names=tuple(child_exes),
+                child_aumids=tuple(child_aumids),
+                child_package_families=tuple(child_families),
+            )
+        )
+        return True
+
+    enum_windows(WNDENUMPROC(_on_window), 0)
+    return windows
+
+
+def post_wm_close(hwnd: int) -> bool:
+    """Post graceful WM_CLOSE to a window handle without terminating the process."""
+    user32 = getattr(getattr(ctypes, "windll", None), "user32", None)
+    if user32 is None:
+        return False
+    post_msg = user32.PostMessageW
+    post_msg.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    post_msg.restype = wintypes.BOOL
+    return bool(post_msg(wintypes.HWND(hwnd), WM_CLOSE, 0, 0))
+
+
+def is_protected_window(win: WindowInfo, current_pid: int) -> bool:
+    """Return True if closing this window could affect Tet itself or critical OS shells."""
+    if win.pid == current_pid:
+        return True
+    if win.class_name in PROTECTED_WINDOW_CLASSES:
+        return True
+
+    low_exe = win.exe_name.lower()
+    if low_exe == "applicationframehost.exe":
+        # Safe to close a hosted packaged app window only when it hosts a non-protected child app.
+        if not (win.child_aumids or win.child_package_families or win.child_exe_names):
+            return True
+        for child_exe in win.child_exe_names:
+            if child_exe.lower() in PROTECTED_PROCESS_NAMES:
+                return True
+        return False
+
+    if low_exe in PROTECTED_PROCESS_NAMES:
+        return True
+
+    return False
+
+
+def _is_entry_protected_for_close(entry: CatalogEntry) -> bool:
+    """Prevent closing OS shell utilities, interpreters, or protected targets."""
+    if entry.executable_path is not None:
+        if entry.executable_path.name.lower() in PROTECTED_PROCESS_NAMES:
+            return True
+    norm = normalize_alias(entry.display_name)
+    if norm in {"file explorer", "task manager", "control panel", "settings", "windows settings"}:
+        return True
+    if entry.aumid and entry.aumid.lower().startswith("microsoft.windows.explorer"):
+        return True
+    return False
+
+
+def _entry_identity_signals(
+    entry: CatalogEntry,
+) -> tuple[set[str], set[str], set[str], set[str]]:
+    """Extract `(expected_aumids, expected_families, expected_exe_paths, expected_exe_names)`."""
+    aumids: set[str] = set()
+    families: set[str] = set()
+    exe_paths: set[str] = set()
+    exe_names: set[str] = set()
+
+    if entry.aumid:
+        low_aumid = entry.aumid.strip().lower()
+        aumids.add(low_aumid)
+        fam = package_family_from_aumid(low_aumid)
+        if fam:
+            families.add(fam)
+        if low_aumid.startswith("com.squirrel."):
+            parts = low_aumid.split(".")
+            if len(parts) >= 3 and parts[-1]:
+                exe_names.add(f"{parts[-1]}.exe")
+
+    norm_name = normalize_alias(entry.display_name)
+    for companion in CORE_COMPANION_AUMIDS.get(norm_name, ()):
+        aumids.add(companion)
+        fam = package_family_from_aumid(companion)
+        if fam:
+            families.add(fam)
+
+    if entry.executable_path is not None:
+        raw_exe = str(entry.executable_path)
+        exe_paths.add(raw_exe.replace("/", "\\").lower())
+        try:
+            exe_paths.add(str(entry.executable_path.resolve()).replace("/", "\\").lower())
+        except OSError:
+            pass
+
+        exe_lower = entry.executable_path.name.lower()
+        if exe_lower == "update.exe":
+            for idx, arg in enumerate(entry.launch_args):
+                if arg == "--processStart" and idx + 1 < len(entry.launch_args):
+                    exe_names.add(entry.launch_args[idx + 1].lower())
+        elif exe_lower not in GENERIC_HOST_EXE_NAMES:
+            exe_names.add(exe_lower)
+
+    return aumids, families, exe_paths, exe_names
+
+
+def _window_matches_entry(win: WindowInfo, entry: CatalogEntry) -> bool:
+    """Determine cleanly whether a visible window belongs to `entry`."""
+    aumids, families, exe_paths, exe_names = _entry_identity_signals(entry)
+
+    # 1. Exact packaged AUMID or PackageFamilyName match (handles Store apps & UWP ApplicationFrameHost).
+    if win.aumid and win.aumid.lower() in aumids:
+        return True
+    if win.package_family_name and win.package_family_name.lower() in families:
+        return True
+    if any(ca in aumids for ca in win.child_aumids):
+        return True
+    if any(cf in families for cf in win.child_package_families):
+        return True
+
+    # ApplicationFrameHost must match ONLY via packaged child identity above, never exe name.
+    if win.exe_name.lower() == "applicationframehost.exe":
+        return False
+
+    # 2. Exact resolved executable path match.
+    win_exe_norm = win.exe_path.replace("/", "\\").lower() if win.exe_path else ""
+    if win_exe_norm and win_exe_norm in exe_paths:
+        return True
+
+    # 3. Exact binary filename match (only for non-host, non-protected executables).
+    if win.exe_name and win.exe_name.lower() in exe_names:
+        return True
+
+    return False
+
+
+def format_window_label(win: WindowInfo) -> str:
+    """Create a readable label identifying a window candidate for the user."""
+    source = win.exe_name or win.class_name or f"pid:{win.pid}"
+    return f"{win.title} ({source})"
+
+
+class WindowController:
+    """Graceful WM_CLOSE window manager backed by injectable Win32 APIs."""
+
+    def __init__(
+        self,
+        *,
+        window_enumerator: Callable[[], Iterable[WindowInfo]] | None = None,
+        post_close_fn: Callable[[int], bool] | None = None,
+        current_pid_fn: Callable[[], int] | None = None,
+    ):
+        self._enumerate_windows = window_enumerator or enumerate_top_level_windows
+        self._post_close = post_close_fn or post_wm_close
+        self._current_pid_fn = current_pid_fn or os.getpid
+
+    def close_for_entries(
+        self,
+        entries: Sequence[CatalogEntry],
+        *,
+        query_label: str,
+    ) -> CloseResult:
+        """Identify matching open windows safely and post WM_CLOSE when unambiguous."""
+        if not entries:
+            return CloseResult(
+                status="not_open",
+                matched_windows=(),
+                closed_window=None,
+                message=f"No application target found for '{query_label}'.",
+            )
+
+        if any(_is_entry_protected_for_close(e) for e in entries):
+            return CloseResult(
+                status="protected",
+                matched_windows=(),
+                closed_window=None,
+                message=f"Closing '{entries[0].display_name}' is restricted for system safety.",
+                error="Protected application or system process",
+            )
+
+        current_pid = self._current_pid_fn()
+        try:
+            all_windows = list(self._enumerate_windows())
+        except OSError as exc:
+            return CloseResult(
+                status="error",
+                matched_windows=(),
+                closed_window=None,
+                message=f"Unable to inspect open windows: {exc}",
+                error=str(exc),
+            )
+
+        matched: list[WindowInfo] = []
+        seen_hwnds: set[int] = set()
+        protected_hit = False
+
+        for win in all_windows:
+            if win.hwnd in seen_hwnds:
+                continue
+            if any(_window_matches_entry(win, entry) for entry in entries):
+                if is_protected_window(win, current_pid):
+                    protected_hit = True
+                    continue
+                seen_hwnds.add(win.hwnd)
+                matched.append(win)
+
+        if protected_hit and not matched:
+            return CloseResult(
+                status="protected",
+                matched_windows=(),
+                closed_window=None,
+                message=f"Refused to close protected system or Tet window for '{entries[0].display_name}'.",
+                error="Protected window",
+            )
+
+        display_label = entries[0].display_name
+        if not matched:
+            return CloseResult(
+                status="not_open",
+                matched_windows=(),
+                closed_window=None,
+                message=f"{display_label} is not currently open.",
+            )
+
+        if len(matched) > 1:
+            labels = "; ".join(format_window_label(w) for w in matched)
+            return CloseResult(
+                status="ambiguous",
+                matched_windows=tuple(matched),
+                closed_window=None,
+                message=(
+                    f"Multiple open windows match '{display_label}': {labels}. "
+                    "Please specify which window you want to close."
+                ),
+                error="Multiple matching windows",
+            )
+
+        target_win = matched[0]
+        try:
+            ok = self._post_close(target_win.hwnd)
+        except OSError as exc:
+            return CloseResult(
+                status="error",
+                matched_windows=(target_win,),
+                closed_window=None,
+                message=f"Failed to send close request to {display_label}: {exc}",
+                error=str(exc),
+            )
+
+        if not ok:
+            return CloseResult(
+                status="error",
+                matched_windows=(target_win,),
+                closed_window=None,
+                message=f"Windows could not close {display_label} ({target_win.title}).",
+                error="WM_CLOSE rejected or window handle invalid",
+            )
+
+        return CloseResult(
+            status="closed",
+            matched_windows=(target_win,),
+            closed_window=target_win,
+            message=f"Closing {display_label} ({target_win.title}).",
+        )

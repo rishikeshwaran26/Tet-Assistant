@@ -28,6 +28,8 @@ from command_executor import (
 from tet import TetAssistant
 from ui.tet_ui import TetUI
 from wake_detector import SpeechSegment
+from whisper_loader import COMMAND_INITIAL_PROMPT
+from window_controller import WindowController, WindowInfo
 
 
 def _touch_exe(path: Path) -> Path:
@@ -137,10 +139,18 @@ class CommandExecutorTests(unittest.TestCase):
             self.popen_calls.append((args, kwargs))
             return object()
 
-        self.executor = CommandExecutor(popen_fn=fake_popen)
+        self.window_controller = WindowController(
+            window_enumerator=lambda: [],
+            post_close_fn=lambda _hwnd: False,
+            current_pid_fn=lambda: 9999,
+        )
+        self.executor = CommandExecutor(
+            popen_fn=fake_popen,
+            window_controller=self.window_controller,
+        )
 
     def test_normalization(self):
-        from command_executor import parse_launch_command
+        from command_executor import parse_close_command, parse_launch_command
 
         self.assertEqual(normalize_command_text("Open Chrome."), "open chrome")
         self.assertEqual(normalize_command_text("  Please, open   Notepad now! "), "open notepad")
@@ -150,9 +160,16 @@ class CommandExecutorTests(unittest.TestCase):
         self.assertEqual(parse_launch_command("Start WhatsApp."), ("start", "whatsapp", "start whatsapp"))
         self.assertEqual(parse_launch_command("Run File Explorer now"), ("run", "file explorer", "run file explorer"))
         self.assertEqual(parse_launch_command("Close Chrome"), (None, "", "close chrome"))
+        self.assertEqual(parse_close_command("Close Chrome."), ("close", "chrome", "close chrome"))
+        self.assertEqual(parse_close_command("Exit Notepad now!"), ("exit", "notepad", "exit notepad"))
+        self.assertEqual(parse_close_command("Open Chrome"), (None, "", "open chrome"))
         chrome_target = self.executor.match("open chrome")
         self.assertIsNotNone(chrome_target)
         self.assertEqual(chrome_target.name, "chrome")
+
+    def test_command_initial_prompt_includes_target_app_vocabulary_cleanly(self):
+        for expected in ("Chrome", "Notepad", "Calculator", "VLC", "WhatsApp", "Visual Studio Code", "VS Code"):
+            self.assertIn(expected, COMMAND_INITIAL_PROMPT)
 
     def test_supported_commands_execute_with_shell_false(self):
         for phrase, expected_name in (
@@ -177,9 +194,12 @@ class CommandExecutorTests(unittest.TestCase):
         for phrase in (
             "what time is it",
             "open nonexistent imaginary app",
-            "close chrome",
+            "close nonexistent imaginary app",
+            "kill chrome",
+            "terminate notepad",
             "uninstall firefox",
             "open chrome and also notepad",
+            "close chrome and notepad",
             "delete all files",
             "chrome",
             "",
@@ -189,6 +209,109 @@ class CommandExecutorTests(unittest.TestCase):
             self.assertFalse(result.executed, phrase)
             self.assertIsNone(result.command_name)
             self.assertEqual(len(self.popen_calls), 0)
+
+    def test_voice_close_and_exit_commands_via_catalog_and_window_controller(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            catalog, paths = _build_mock_catalog(Path(tmp))
+            open_windows = [
+                WindowInfo(10, 1001, "notes.txt - Notepad", "Notepad", str(paths["notepad"]), "notepad.exe"),
+                WindowInfo(11, 1002, "New Tab - Google Chrome", "Chrome_WidgetWin_1", str(paths["chrome"]), "chrome.exe"),
+                WindowInfo(12, 1003, "VLC media player", "QtQWindowIcon", str(paths["vlc"]), "vlc.exe"),
+                WindowInfo(
+                    13,
+                    1004,
+                    "WhatsApp",
+                    "WinUIDesktopWin32WindowClass",
+                    r"C:\Program Files\WindowsApps\5319275A.WhatsAppDesktop_1.0_x64__cv1g1gvanyjgm\WhatsApp.exe",
+                    "whatsapp.exe",
+                    aumid="5319275a.whatsappdesktop_cv1g1gvanyjgm!app",
+                    package_family_name="5319275a.whatsappdesktop_cv1g1gvanyjgm",
+                ),
+                WindowInfo(14, 1005, "workspace - Visual Studio Code", "Chrome_WidgetWin_1", str(paths["vscode_user"]), "code.exe"),
+                WindowInfo(
+                    15,
+                    1006,
+                    "Mozilla Firefox",
+                    "MozillaWindowClass",
+                    r"C:\Program Files\WindowsApps\Mozilla.Firefox_1.0_x64__n80bbvh6b1yt2\firefox.exe",
+                    "firefox.exe",
+                    aumid="mozilla.firefox_n80bbvh6b1yt2!app",
+                    package_family_name="mozilla.firefox_n80bbvh6b1yt2",
+                ),
+                WindowInfo(
+                    16,
+                    4000,
+                    "Calculator",
+                    "ApplicationFrameWindow",
+                    r"C:\Windows\System32\ApplicationFrameHost.exe",
+                    "applicationframehost.exe",
+                    child_exe_names=("calculatorapp.exe",),
+                    child_aumids=("microsoft.windowscalculator_8wekyb3d8bbwe!app",),
+                    child_package_families=("microsoft.windowscalculator_8wekyb3d8bbwe",),
+                ),
+                WindowInfo(17, 1007, "Tet", "QtQWindow", r"C:\Python314\python.exe", "python.exe"),
+                WindowInfo(18, 1008, "File Explorer", "CabinetWClass", str(paths["explorer"]), "explorer.exe"),
+            ]
+            posted_closes: list[int] = []
+
+            executor = CommandExecutor(
+                catalog=catalog,
+                popen_fn=lambda *a, **kw: self.fail("Launch Popen must not be called for close commands"),
+                window_controller=WindowController(
+                    window_enumerator=lambda: open_windows,
+                    post_close_fn=lambda hwnd: (posted_closes.append(hwnd) or True),
+                    current_pid_fn=lambda: 1007,
+                ),
+            )
+
+            close_cases = (
+                ("Close Notepad.", 10, "notepad"),
+                ("Close Chrome.", 11, "chrome"),
+                ("Close VLC.", 12, "vlc media player"),
+                ("Exit V.L.C.", 12, "vlc media player"),
+                ("Close WhatsApp.", 13, "whatsapp"),
+                ("Exit What's App.", 13, "whatsapp"),
+                ("Close Visual Studio Code.", 14, "visual studio code"),
+                ("Close VS Code.", 14, "visual studio code"),
+                ("Close Firefox.", 15, "firefox"),
+                ("Close Calculator.", 16, "calculator"),
+            )
+            for phrase, expected_hwnd, expected_cmd in close_cases:
+                posted_closes.clear()
+                res = executor.execute(phrase)
+                self.assertTrue(res.matched, phrase)
+                self.assertTrue(res.executed, f"{phrase}: {res}")
+                self.assertEqual(res.action, "close")
+                self.assertEqual(res.launch_method, "wm_close")
+                self.assertEqual(res.command_name, expected_cmd)
+                self.assertEqual(posted_closes, [expected_hwnd], phrase)
+
+            # Not-open app reports cleanly without crashing
+            posted_closes.clear()
+            paint_res = executor.execute("Close Paint.")
+            self.assertTrue(paint_res.matched)
+            self.assertFalse(paint_res.executed)
+            self.assertIsNone(paint_res.error)
+            self.assertIn("not currently open", paint_res.message.lower())
+            self.assertEqual(posted_closes, [])
+
+            # Protected OS apps (File Explorer / Settings) cannot be closed
+            exp_res = executor.execute("Close File Explorer.")
+            self.assertTrue(exp_res.matched)
+            self.assertFalse(exp_res.executed)
+            self.assertIn("Protected", exp_res.error or "")
+            self.assertEqual(posted_closes, [])
+
+            # Ambiguous multi-window case asks user instead of closing arbitrarily
+            open_windows.append(
+                WindowInfo(19, 1009, "draft.txt - Notepad", "Notepad", str(paths["notepad"]), "notepad.exe")
+            )
+            ambig_res = executor.execute("Close Notepad.")
+            self.assertTrue(ambig_res.matched)
+            self.assertFalse(ambig_res.executed)
+            self.assertTrue(ambig_res.ambiguous)
+            self.assertEqual(len(ambig_res.candidates), 2)
+            self.assertEqual(posted_closes, [])
 
     def test_universal_catalog_verbs_aliases_and_dual_launch_backends(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -501,11 +624,22 @@ class TetAssistantCommandIntegrationTests(unittest.TestCase):
                 "Open VS Code.",
                 "Hey Tet.",
                 "Launch VLC.",
+                "Hey Tet.",
+                "Close VLC.",
             ])
             assistant.transcribe_audio = lambda _audio, initial_prompt=None: next(transcripts)
 
+            posted_closes: list[int] = []
+            executor._window_controller = WindowController(
+                window_enumerator=lambda: [
+                    WindowInfo(91, 9100, "VLC media player", "QtQWindowIcon", str(paths["vlc"]), "vlc.exe"),
+                ],
+                post_close_fn=lambda hwnd: (posted_closes.append(hwnd) or True),
+                current_pid_fn=lambda: 9999,
+            )
+
             q = queue.Queue()
-            for idx in range(1, 7):
+            for idx in range(1, 9):
                 q.put(SpeechSegment(idx, np.zeros(1600, dtype=np.float32), 4, 0.1, 0.1))
             assistant.segmenter.utterance_queue = q
 
@@ -529,6 +663,7 @@ class TetAssistantCommandIntegrationTests(unittest.TestCase):
             self.assertEqual(aumid_calls, [("5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App", None)])
             self.assertEqual(len(popen_calls), 1)
             self.assertEqual(popen_calls[0][0], [str(paths["vlc"])])
+            self.assertEqual(posted_closes, [91])
             self.assertEqual(assistant.state, "IDLE")
 
 

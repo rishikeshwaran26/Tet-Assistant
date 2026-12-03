@@ -12,7 +12,11 @@ DEFAULT_DEVICE = "cuda"
 DEFAULT_COMPUTE_TYPE = "float16"
 
 WAKE_INITIAL_PROMPT = "Hey Tet. Hello Tet."
-COMMAND_INITIAL_PROMPT = "Open Chrome. Open Notepad. Open Calculator."
+COMMAND_INITIAL_PROMPT = (
+    "Open Chrome. Open Notepad. Open Calculator. "
+    "Launch VLC. Start WhatsApp. Open Visual Studio Code. "
+    "Open VS Code. Close Firefox. Exit Settings."
+)
 MAX_NO_SPEECH_PROB = 0.75
 DEFAULT_TEMPERATURE = 0.0
 DEFAULT_NO_REPEAT_NGRAM_SIZE = 2
