@@ -14,6 +14,13 @@ import benchmark_baseline
 import record_baseline_samples
 from audio_capture import CHUNK_SIZE, SAMPLE_RATE, select_input_device
 from wake_detector import SpeechSegmenter
+from whisper_loader import (
+    COMMAND_INITIAL_PROMPT,
+    DEFAULT_NO_REPEAT_NGRAM_SIZE,
+    DEFAULT_TEMPERATURE,
+    normalize_utterance_audio,
+    transcribe_utterance,
+)
 
 
 class _FakeModel:
@@ -170,6 +177,50 @@ class BaselineToolsTests(unittest.TestCase):
         for _ in range(135):
             noisy_seg.process_frame(np.full(CHUNK_SIZE, 0.003, dtype=np.float32), 0.003)
         self.assertGreater(noisy_seg.current_threshold, 0.003)
+
+    def test_step_c_bounded_normalization_and_decoding_settings(self):
+        # Noise / near-silence below min_peak (0.015) must remain untouched (1.0x gain)
+        quiet_noise = np.full(1024, 0.0005, dtype=np.float32)
+        norm_noise, g_noise = normalize_utterance_audio(quiet_noise)
+        self.assertEqual(g_noise, 1.0)
+        self.assertTrue(np.allclose(norm_noise, quiet_noise))
+
+        # Faint 0.0062 peak stays untouched (below 0.015 min_peak)
+        faint = np.full(1024, 0.0062, dtype=np.float32)
+        _, g_faint = normalize_utterance_audio(faint)
+        self.assertEqual(g_faint, 1.0)
+
+        # Quiet speech (peak=0.05) scales by max_gain=8.0x to 0.40
+        quiet_speech = np.full(1024, 0.05, dtype=np.float32)
+        norm_speech, g_speech = normalize_utterance_audio(quiet_speech)
+        self.assertAlmostEqual(g_speech, 8.0, places=3)
+        self.assertAlmostEqual(float(np.max(np.abs(norm_speech))), 0.40, places=3)
+
+        # Normal speech (peak=0.10) scales to target_peak=0.50 (gain=5.0x)
+        med_speech = np.full(1024, 0.10, dtype=np.float32)
+        norm_med, g_med = normalize_utterance_audio(med_speech)
+        self.assertAlmostEqual(g_med, 5.0, places=3)
+        self.assertAlmostEqual(float(np.max(np.abs(norm_med))), 0.50, places=3)
+
+        # Loud speech (peak=0.80) is not attenuated
+        loud = np.full(1024, 0.80, dtype=np.float32)
+        _, g_loud = normalize_utterance_audio(loud)
+        self.assertEqual(g_loud, 1.0)
+
+        # Verify transcribe_utterance passes tuned Step C kwargs
+        captured_kwargs = {}
+
+        class _SpyModel:
+            def transcribe(self, _audio, **kwargs):
+                captured_kwargs.update(kwargs)
+                return [], None
+
+        transcribe_utterance(_SpyModel(), med_speech, initial_prompt=COMMAND_INITIAL_PROMPT)
+        self.assertEqual(captured_kwargs["temperature"], DEFAULT_TEMPERATURE)
+        self.assertEqual(captured_kwargs["no_repeat_ngram_size"], DEFAULT_NO_REPEAT_NGRAM_SIZE)
+        self.assertTrue(captured_kwargs["vad_filter"])
+        self.assertFalse(captured_kwargs["condition_on_previous_text"])
+        self.assertEqual(captured_kwargs["initial_prompt"], COMMAND_INITIAL_PROMPT)
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@ Tet is a Windows desktop voice assistant prototype built with Python, PySide6, F
 - **Wake Phrase Detection:** Adaptive RMS `SpeechSegmenter` (`0.0008` quiet-room base floor / `4.0x` noise-floor multiplier, `min_speech_chunks=2`, `0.9 s` trailing silence) paired with word-boundary `"Hey Tet"` / `"Hello Tet"` matching (`my_assistant/wake_detector.py`).
 - **Left Ctrl Activation:** Holding Left Ctrl continuously for `5.0 s` (via Win32 `GetAsyncKeyState(0xA2)`) activates `LISTENING` and remains active after the key is released (`my_assistant/hotkey_monitor.py`).
 
-### Phase 2 (Steps 2–B) — Safe Command Execution & Calibrated Segmentation
+### Phase 2 (Steps 2–C) — Safe Command Execution, Segmentation & Decoding Tuning
 - **Two-Step Execution Flow:** Activate with `"Hey Tet"` / `"Hello Tet"` (or `5 s` Left Ctrl hold), then speak a supported command (`my_assistant/command_executor.py`, `my_assistant/tet.py`).
 - **Allowlisted Applications:**
   - `"Open Chrome"` / `"Open Google Chrome"`
@@ -20,8 +20,11 @@ Tet is a Windows desktop voice assistant prototype built with Python, PySide6, F
 - **Security:** Normalizes text, rejects shell metacharacters and unknown commands, and launches only pre-approved local executables with `subprocess.Popen(..., shell=False)`.
 - **Step B Segmentation Improvement (Real-Voice Benchmark Replay on 17 WAVs):**
   - Speech segmentation improved from `7/15 (46.7%)` (`8` dropped) to **`15/15 (100.0%)` (`0` dropped)**.
-  - Wake phrase detection improved from `0/6 (0.0%)` to **`5/6 (83.3%)`** (`Hello Tet`: `3/3`, `Hey Tet`: `2/3`), while keeping Whisper `tiny.en` decoding settings unchanged (`1/9` command accuracy before Step C tuning).
-  - Room-noise false triggers remained **`0/2`** (`0` wake / `0` command).
+  - Wake phrase detection improved from `0/6 (0.0%)` to **`5/6 (83.3%)`** (`Hello Tet`: `3/3`, `Hey Tet`: `2/3`).
+- **Step C Normalization & Whisper Decoding Tuning (`my_assistant/whisper_loader.py`, `my_assistant/tet.py`):**
+  - Added bounded utterance-level peak normalization (`target_peak=0.5`, `max_gain=8.0`, `min_peak=0.015` so noise and ultra-faint frames remain unamplified) and deterministic decoding (`temperature=0.0`, `vad_filter=True`, `no_repeat_ngram_size=3`, command `initial_prompt="Open Chrome. Open Notepad. Open Calculator."`).
+  - Exact command recognition on the 9 recorded command WAVs improved from `1/9 (11.1%)` to **`9/9 (100.0%)`** (`Open Notepad`: `3/3`, `Open Calculator`: `3/3`, `Open Chrome`: `3/3`).
+  - Wake recognition remained **`5/6 (83.3%)`** and room-noise false triggers remained **`0/2`**.
 
 ## Project Structure
 

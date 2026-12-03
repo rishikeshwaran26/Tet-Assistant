@@ -13,15 +13,17 @@ from hotkey_monitor import LeftCtrlMonitor
 from ui.tet_ui import TetUI
 from wake_detector import SpeechSegment, SpeechSegmenter, normalize_and_match_wake_phrase
 from whisper_loader import (
+    COMMAND_INITIAL_PROMPT,
     DEFAULT_COMPUTE_TYPE,
     DEFAULT_DEVICE,
     DEFAULT_MODEL_NAME,
+    WAKE_INITIAL_PROMPT,
     load_whisper_model,
+    transcribe_utterance,
 )
 
 
 LISTENING_TIMEOUT_SECONDS = 15.0
-MAX_NO_SPEECH_PROB = 0.75
 
 
 # ============================================================
@@ -182,30 +184,12 @@ class TetAssistant:
         initial_prompt: str | None = None,
     ) -> str:
         """Transcribe float32 16 kHz audio with the loaded Whisper model."""
-        if self.model is None or audio.size == 0:
-            return ""
-
-        kwargs = {
-            "language": "en",
-            "beam_size": 5,
-            "vad_filter": True,
-            "condition_on_previous_text": False,
-        }
-        if initial_prompt:
-            kwargs["initial_prompt"] = initial_prompt
-
-        segments, _info = self.model.transcribe(audio, **kwargs)
-
-        parts: list[str] = []
-        for segment in segments:
-            no_speech_prob = getattr(segment, "no_speech_prob", 0.0)
-            if no_speech_prob is not None and no_speech_prob > MAX_NO_SPEECH_PROB:
-                continue
-            text = segment.text.strip()
-            if text:
-                parts.append(text)
-
-        return " ".join(parts).strip()
+        return transcribe_utterance(
+            self.model,
+            audio,
+            initial_prompt=initial_prompt,
+            normalize=True,
+        )
 
     def process_segment(self, segment: SpeechSegment):
         """Process one queued audio segment according to the current assistant state."""
@@ -218,7 +202,10 @@ class TetAssistant:
 
         if current_state == "LISTENING":
             self._set_state("THINKING")
-            text = self.transcribe_audio(segment.audio)
+            text = self.transcribe_audio(
+                segment.audio,
+                initial_prompt=COMMAND_INITIAL_PROMPT,
+            )
             if self._stop_event.is_set():
                 return
             if text:
@@ -239,7 +226,7 @@ class TetAssistant:
         # IDLE: transcribe silently without flashing THINKING on unrelated chatter.
         text = self.transcribe_audio(
             segment.audio,
-            initial_prompt="Hey Tet. Hello Tet.",
+            initial_prompt=WAKE_INITIAL_PROMPT,
         )
         if self._stop_event.is_set() or not text:
             return

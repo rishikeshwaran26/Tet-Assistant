@@ -3,11 +3,22 @@ import os
 import sys
 from pathlib import Path
 
+import numpy as np
+
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_VENV = BASE_DIR / ".venv"
 DEFAULT_MODEL_NAME = "tiny.en"
 DEFAULT_DEVICE = "cuda"
 DEFAULT_COMPUTE_TYPE = "float16"
+
+WAKE_INITIAL_PROMPT = "Hey Tet. Hello Tet."
+COMMAND_INITIAL_PROMPT = "Open Chrome. Open Notepad. Open Calculator."
+MAX_NO_SPEECH_PROB = 0.75
+DEFAULT_TEMPERATURE = 0.0
+DEFAULT_NO_REPEAT_NGRAM_SIZE = 3
+NORM_TARGET_PEAK = 0.5
+NORM_MAX_GAIN = 8.0
+NORM_MIN_PEAK = 0.015
 
 # Keep Windows DLL directory handles alive for the lifetime of the process.
 _DLL_HANDLES: list[object] = []
@@ -147,3 +158,62 @@ def load_whisper_model(
         kwargs["local_files_only"] = local_files_only
 
     return WhisperModel(model_name, **kwargs)
+
+
+def normalize_utterance_audio(
+    audio: np.ndarray,
+    target_peak: float = NORM_TARGET_PEAK,
+    max_gain: float = NORM_MAX_GAIN,
+    min_peak: float = NORM_MIN_PEAK,
+) -> tuple[np.ndarray, float]:
+    """Scale quiet segmented speech toward target_peak without amplifying silence/noise."""
+    samples = np.asarray(audio, dtype=np.float32)
+    if samples.size == 0:
+        return samples, 1.0
+
+    peak = float(np.max(np.abs(samples)))
+    if peak < min_peak:
+        return samples, 1.0
+
+    gain = min(target_peak / peak, max_gain)
+    if gain <= 1.0:
+        return samples, 1.0
+
+    scaled = np.clip(samples * gain, -1.0, 1.0).astype(np.float32, copy=False)
+    return scaled, gain
+
+
+def transcribe_utterance(
+    model,
+    audio: np.ndarray,
+    initial_prompt: str | None = None,
+    normalize: bool = True,
+) -> str:
+    """Transcribe one segmented float32 16 kHz utterance with tuned Step C settings."""
+    if model is None or audio.size == 0:
+        return ""
+
+    prepared = normalize_utterance_audio(audio)[0] if normalize else audio
+    kwargs: dict[str, object] = {
+        "language": "en",
+        "beam_size": 5,
+        "vad_filter": True,
+        "condition_on_previous_text": False,
+        "temperature": DEFAULT_TEMPERATURE,
+        "no_repeat_ngram_size": DEFAULT_NO_REPEAT_NGRAM_SIZE,
+    }
+    if initial_prompt:
+        kwargs["initial_prompt"] = initial_prompt
+
+    segments, _info = model.transcribe(prepared, **kwargs)
+
+    parts: list[str] = []
+    for segment in segments:
+        no_speech_prob = getattr(segment, "no_speech_prob", 0.0)
+        if no_speech_prob is not None and no_speech_prob > MAX_NO_SPEECH_PROB:
+            continue
+        text = segment.text.strip()
+        if text:
+            parts.append(text)
+
+    return " ".join(parts).strip()

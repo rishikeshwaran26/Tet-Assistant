@@ -14,15 +14,16 @@ from command_executor import CommandExecutor, normalize_command_text
 from record_baseline_samples import BASELINE_DIR, BASELINE_SAMPLES, SampleSpec
 from wake_detector import SpeechSegment, SpeechSegmenter, normalize_and_match_wake_phrase
 from whisper_loader import (
+    COMMAND_INITIAL_PROMPT,
     DEFAULT_COMPUTE_TYPE,
     DEFAULT_DEVICE,
     DEFAULT_MODEL_NAME,
+    WAKE_INITIAL_PROMPT,
     load_whisper_model,
+    transcribe_utterance,
 )
 
 
-MAX_NO_SPEECH_PROB = 0.75
-WAKE_INITIAL_PROMPT = "Hey Tet. Hello Tet."
 PUNCT_NORM_PATTERN = re.compile(r"[^\w\s]")
 
 
@@ -132,26 +133,13 @@ def replay_through_segmenter(audio: np.ndarray, samplerate: int = SAMPLE_RATE) -
 
 
 def transcribe_with_current_settings(model, audio: np.ndarray, initial_prompt: str | None) -> str:
-    """Transcribe audio using Tet's exact current Whisper tiny.en settings."""
-    kwargs = {
-        "language": "en",
-        "beam_size": 5,
-        "vad_filter": True,
-        "condition_on_previous_text": False,
-    }
-    if initial_prompt:
-        kwargs["initial_prompt"] = initial_prompt
-
-    segments, _info = model.transcribe(audio, **kwargs)
-    parts: list[str] = []
-    for seg in segments:
-        no_speech_prob = getattr(seg, "no_speech_prob", 0.0)
-        if no_speech_prob is not None and no_speech_prob > MAX_NO_SPEECH_PROB:
-            continue
-        txt = seg.text.strip()
-        if txt:
-            parts.append(txt)
-    return " ".join(parts).strip()
+    """Transcribe audio using Tet's shared utterance normalization and Whisper settings."""
+    return transcribe_utterance(
+        model,
+        audio,
+        initial_prompt=initial_prompt,
+        normalize=True,
+    )
 
 
 def evaluate_baseline(
@@ -212,7 +200,7 @@ def evaluate_baseline(
             elif spec.category == "command":
                 for tr in traces:
                     tr.text = transcribe_with_current_settings(
-                        model, tr.segment.audio, initial_prompt=None
+                        model, tr.segment.audio, initial_prompt=COMMAND_INITIAL_PROMPT
                     )
                 ev.combined_text = " ".join(tr.text for tr in traces if tr.text).strip()
                 ev.phrase_exact_match = (
@@ -235,7 +223,7 @@ def evaluate_baseline(
                         model, tr.segment.audio, initial_prompt=WAKE_INITIAL_PROMPT
                     )
                     c_txt = transcribe_with_current_settings(
-                        model, tr.segment.audio, initial_prompt=None
+                        model, tr.segment.audio, initial_prompt=COMMAND_INITIAL_PROMPT
                     )
                     tr.text = w_txt or c_txt
                     if w_txt:
