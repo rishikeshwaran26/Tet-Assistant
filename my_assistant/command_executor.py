@@ -4,7 +4,23 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import threading
 from typing import Callable, Iterable
+
+from app_discovery import (
+    AppCatalog,
+    CatalogEntry,
+    CatalogLookupResult,
+    SOURCE_CORE_BUILTIN,
+    _is_blocked_display_name,
+    activate_aumid,
+    discover_applications,
+    is_protected_windowsapps_path,
+    is_valid_aumid,
+    normalize_alias,
+    validate_exe_path,
+    validate_shortcut_arguments,
+)
 
 
 SHELL_METACHAR_PATTERN = re.compile(r"[&|;$`<>{}()\\/=\[\]*~]")
@@ -24,6 +40,15 @@ TRAILING_FILLERS = (
     " please",
     " now",
 )
+
+SUPPORTED_LAUNCH_VERBS: tuple[str, ...] = ("open", "launch", "start", "run")
+
+_CORE_COMMAND_NAMES: dict[str, str] = {
+    "google chrome": "chrome",
+    "chrome": "chrome",
+    "notepad": "notepad",
+    "calculator": "calculator",
+}
 
 
 @dataclass(frozen=True)
@@ -47,6 +72,9 @@ class CommandResult:
     normalized_text: str
     message: str
     error: str | None = None
+    ambiguous: bool = False
+    candidates: tuple[str, ...] = ()
+    launch_method: str | None = None
 
 
 def build_default_targets() -> tuple[AppTarget, ...]:
@@ -117,33 +145,213 @@ def normalize_command_text(text: str) -> str:
     return normalized
 
 
+def parse_launch_command(raw_text: str) -> tuple[str | None, str, str]:
+    """Normalize text and extract `(verb, query_text, full_normalized)` if valid."""
+    normalized = normalize_command_text(raw_text)
+    if not normalized:
+        return None, "", ""
+
+    words = normalized.split()
+    if len(words) < 2 or words[0] not in SUPPORTED_LAUNCH_VERBS:
+        return None, "", normalized
+
+    return words[0], " ".join(words[1:]), normalized
+
+
+def _format_candidate_label(entry: CatalogEntry) -> str:
+    if entry.executable_path is not None:
+        return f"{entry.display_name} [{entry.executable_path}]"
+    if entry.aumid:
+        return f"{entry.display_name} [{entry.aumid}]"
+    return entry.display_name
+
+
+def _canonical_command_name(entry: CatalogEntry) -> str:
+    norm = normalize_alias(entry.display_name)
+    if entry.source == SOURCE_CORE_BUILTIN and norm in _CORE_COMMAND_NAMES:
+        return _CORE_COMMAND_NAMES[norm]
+    return norm or entry.app_id
+
+
+def validate_catalog_entry_for_launch(
+    entry: CatalogEntry,
+    *,
+    file_exists_fn: Callable[[Path], bool] | None = None,
+) -> tuple[bool, Path | None, str | None, str | None]:
+    """Strictly re-validate a CatalogEntry immediately before launch.
+
+    Returns `(is_valid, validated_exe_path, error_code, error_message)`.
+    """
+    blocked_name = _is_blocked_display_name(entry.display_name)
+    if blocked_name is not None:
+        return (
+            False,
+            None,
+            f"Unsafe catalog entry: {blocked_name}",
+            f"Refused unsafe application entry '{entry.display_name}'.",
+        )
+
+    if entry.launch_method == "executable":
+        if entry.executable_path is None:
+            return (
+                False,
+                None,
+                "Executable not found",
+                f"Executable for {entry.display_name} was not found.",
+            )
+
+        exe_path, exe_err = validate_exe_path(
+            str(entry.executable_path),
+            allow_squirrel_updater=True,
+            file_exists_fn=file_exists_fn,
+        )
+        if exe_path is None:
+            if exe_err == "missing_executable":
+                return (
+                    False,
+                    None,
+                    "Executable not found",
+                    f"Executable for {entry.display_name} was not found.",
+                )
+            return (
+                False,
+                None,
+                f"Unsafe catalog entry: {exe_err}",
+                f"Refused unsafe executable target for {entry.display_name}.",
+            )
+
+        if entry.launch_args:
+            joined_args = " ".join(f'"{arg}"' if " " in arg else arg for arg in entry.launch_args)
+            validated_args, arg_err = validate_shortcut_arguments(
+                exe_path, joined_args, file_exists_fn=file_exists_fn
+            )
+            if arg_err is not None or validated_args != entry.launch_args:
+                return (
+                    False,
+                    None,
+                    f"Unsafe catalog entry: {arg_err or 'argument_mismatch'}",
+                    f"Refused unsafe launch arguments for {entry.display_name}.",
+                )
+
+        return True, exe_path, None, None
+
+    if entry.launch_method == "aumid":
+        if entry.launch_args:
+            return (
+                False,
+                None,
+                "Unsafe catalog entry: unexpected_aumid_arguments",
+                f"Refused unexpected launch arguments for packaged app {entry.display_name}.",
+            )
+        if not entry.aumid or not is_valid_aumid(entry.aumid) or is_protected_windowsapps_path(entry.aumid):
+            return (
+                False,
+                None,
+                "Unsafe catalog entry: invalid_aumid",
+                f"Refused invalid packaged application identifier for {entry.display_name}.",
+            )
+        return True, None, None, None
+
+    return (
+        False,
+        None,
+        f"Unsafe catalog entry: unsupported_launch_method:{entry.launch_method}",
+        f"Unsupported launch method for {entry.display_name}.",
+    )
+
+
 class CommandExecutor:
-    """Safe allowlisted command matcher and launcher using subprocess.Popen(shell=False)."""
+    """Safe allowlisted and discovered-catalog launcher (subprocess.Popen shell=False + COM AUMID)."""
 
     def __init__(
         self,
         targets: Iterable[AppTarget] | None = None,
         popen_fn: Callable[..., object] | None = None,
         which_fn: Callable[[str], str | None] | None = None,
+        *,
+        catalog: AppCatalog | None = None,
+        catalog_provider: Callable[[], AppCatalog] | None = None,
+        aumid_activator_fn: Callable[[str, str | None], int] | None = None,
+        file_exists_fn: Callable[[Path], bool] | None = None,
     ):
-        target_tuple = tuple(targets) if targets is not None else build_default_targets()
-        self.targets = target_tuple
-        self._phrase_map: dict[str, AppTarget] = {}
-        for target in target_tuple:
-            for phrase in target.phrases:
-                self._phrase_map[phrase] = target
-
         self._popen = popen_fn or subprocess.Popen
         self._which = which_fn or shutil.which
+        self._file_exists_fn = file_exists_fn
+        self._aumid_activator = aumid_activator_fn or activate_aumid
+        self._catalog_lock = threading.Lock()
+        self._catalog: AppCatalog | None = None
+        self._compact_index: dict[str, tuple[CatalogEntry, ...]] = {}
+        self._catalog_provider = catalog_provider or discover_applications
+
+        # Legacy explicit-targets mode when `targets` is passed without `catalog`.
+        if targets is not None and catalog is None:
+            target_tuple = tuple(targets)
+            self._use_catalog = False
+            self.targets = target_tuple
+            self._phrase_map: dict[str, AppTarget] = {}
+            for target in target_tuple:
+                for phrase in target.phrases:
+                    self._phrase_map[phrase] = target
+        else:
+            self._use_catalog = True
+            self.targets = build_default_targets()
+            self._phrase_map = {}
+            if catalog is not None:
+                self._set_catalog_locked(catalog)
+
+    def _set_catalog_locked(self, catalog: AppCatalog) -> None:
+        self._catalog = catalog
+        compact_buckets: dict[str, list[CatalogEntry]] = {}
+        for alias, matches in catalog.alias_index.items():
+            compact = "".join(alias.split())
+            if len(compact) < 3:
+                continue
+            bucket = compact_buckets.setdefault(compact, [])
+            for entry in matches:
+                if all(existing.app_id != entry.app_id for existing in bucket):
+                    bucket.append(entry)
+        self._compact_index = {
+            compact: tuple(entries) for compact, entries in compact_buckets.items()
+        }
+
+    def get_catalog(self, *, refresh: bool = False) -> AppCatalog | None:
+        """Return active AppCatalog in catalog mode (discovering lazily on first use)."""
+        if not self._use_catalog:
+            return None
+        with self._catalog_lock:
+            if self._catalog is None or refresh:
+                catalog = self._catalog_provider()
+                self._set_catalog_locked(catalog)
+            return self._catalog
+
+    def warmup(self) -> AppCatalog | None:
+        """Pre-populate the discovery catalog in background startup before listening."""
+        return self.get_catalog(refresh=False)
 
     def match(self, normalized_text: str) -> AppTarget | None:
-        """Return the allowlisted AppTarget for an exact normalized command, or None."""
+        """Return matching AppTarget for an already-normalized command (catalog or static), or None."""
         if not normalized_text:
             return None
-        return self._phrase_map.get(normalized_text)
+        if not self._use_catalog:
+            return self._phrase_map.get(normalized_text)
+
+        verb, query, _ = parse_launch_command(normalized_text)
+        if verb is None or not query:
+            return None
+        lookup = self._lookup_catalog(verb, query)
+        if lookup.status != "matched" or lookup.entry is None:
+            return None
+        entry = lookup.entry
+        return AppTarget(
+            name=_canonical_command_name(entry),
+            display_name=entry.display_name,
+            phrases=(normalized_text,),
+            executable_candidates=(entry.executable_path,) if entry.executable_path else (),
+            which_names=(),
+        )
 
     def resolve_executable(self, target: AppTarget) -> Path | None:
-        """Resolve an existing executable path strictly from allowlisted candidates."""
+        """Resolve an existing executable path strictly from legacy allowlisted candidates."""
         for candidate in target.executable_candidates:
             if candidate.is_file():
                 return candidate
@@ -157,8 +365,152 @@ class CommandExecutor:
 
         return None
 
+    def _lookup_catalog(self, verb: str, query: str) -> CatalogLookupResult:
+        catalog = self.get_catalog()
+        if catalog is None or not query:
+            return CatalogLookupResult("not_found", query, None, ())
+
+        query_variants: list[str] = [query]
+        if verb == "start" and query.startswith("up ") and len(query) > 3:
+            query_variants.append(query[3:].strip())
+        for variant in list(query_variants):
+            if variant.startswith("the ") and len(variant) > 4:
+                query_variants.append(variant[4:].strip())
+
+        # 1. Exact alias lookup against catalog
+        for variant in query_variants:
+            res = catalog.resolve_alias(variant)
+            if res.status != "not_found":
+                return res
+
+        # 2. Safe exact space-collapsed fallback (no edit-distance guessing)
+        for variant in query_variants:
+            compact = "".join(variant.split())
+            if len(compact) >= 3 and compact in self._compact_index:
+                matches = self._compact_index[compact]
+                if len(matches) == 1:
+                    return CatalogLookupResult("matched", variant, matches[0], matches)
+                return CatalogLookupResult("ambiguous", variant, None, matches)
+
+        return CatalogLookupResult("not_found", query, None, ())
+
     def execute(self, raw_text: str) -> CommandResult:
-        """Normalize, allowlist-match, and launch the requested application safely."""
+        """Normalize, match against allowlist/catalog, validate, and safely launch an application."""
+        if not self._use_catalog:
+            return self._execute_legacy_targets(raw_text)
+
+        verb, query, normalized = parse_launch_command(raw_text)
+        if verb is None or not query:
+            return CommandResult(
+                matched=False,
+                executed=False,
+                command_name=None,
+                normalized_text=normalized,
+                message=f"Unknown or unsupported command: {raw_text.strip()!r}",
+            )
+
+        lookup = self._lookup_catalog(verb, query)
+        if lookup.status == "not_found":
+            return CommandResult(
+                matched=False,
+                executed=False,
+                command_name=None,
+                normalized_text=normalized,
+                message=f"Unknown or unsupported command: {raw_text.strip()!r}",
+            )
+
+        if lookup.status == "ambiguous":
+            cand_labels = tuple(_format_candidate_label(c) for c in lookup.candidates)
+            joined = "; ".join(cand_labels)
+            return CommandResult(
+                matched=True,
+                executed=False,
+                command_name=None,
+                normalized_text=normalized,
+                message=(
+                    f"Multiple applications match '{lookup.query}': {joined}. "
+                    "Please specify which installation you want."
+                ),
+                error="Ambiguous application name",
+                ambiguous=True,
+                candidates=cand_labels,
+            )
+
+        entry = lookup.entry
+        assert entry is not None
+        cmd_name = _canonical_command_name(entry)
+
+        valid, exe_path, err_code, err_msg = validate_catalog_entry_for_launch(
+            entry, file_exists_fn=self._file_exists_fn
+        )
+        if not valid:
+            return CommandResult(
+                matched=True,
+                executed=False,
+                command_name=cmd_name,
+                normalized_text=normalized,
+                message=err_msg or f"Cannot safely launch {entry.display_name}.",
+                error=err_code,
+                launch_method=entry.launch_method,
+            )
+
+        if entry.launch_method == "executable":
+            assert exe_path is not None
+            argv = [str(exe_path), *entry.launch_args]
+            try:
+                self._popen(
+                    argv,
+                    shell=False,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    close_fds=True,
+                    creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+                )
+            except OSError as exc:
+                return CommandResult(
+                    matched=True,
+                    executed=False,
+                    command_name=cmd_name,
+                    normalized_text=normalized,
+                    message=f"Failed to launch {entry.display_name}: {exc}",
+                    error=str(exc),
+                    launch_method="executable",
+                )
+            return CommandResult(
+                matched=True,
+                executed=True,
+                command_name=cmd_name,
+                normalized_text=normalized,
+                message=f"Opened {entry.display_name}.",
+                launch_method="executable",
+            )
+
+        # Packaged Windows app via validated COM AUMID activation
+        assert entry.aumid is not None
+        try:
+            self._aumid_activator(entry.aumid, None)
+        except (OSError, ValueError, RuntimeError) as exc:
+            return CommandResult(
+                matched=True,
+                executed=False,
+                command_name=cmd_name,
+                normalized_text=normalized,
+                message=f"Failed to launch {entry.display_name}: {exc}",
+                error=str(exc),
+                launch_method="aumid",
+            )
+
+        return CommandResult(
+            matched=True,
+            executed=True,
+            command_name=cmd_name,
+            normalized_text=normalized,
+            message=f"Opened {entry.display_name}.",
+            launch_method="aumid",
+        )
+
+    def _execute_legacy_targets(self, raw_text: str) -> CommandResult:
         normalized = normalize_command_text(raw_text)
         target = self.match(normalized)
 
@@ -180,6 +532,7 @@ class CommandExecutor:
                 normalized_text=normalized,
                 message=f"Executable for {target.display_name} was not found.",
                 error="Executable not found",
+                launch_method="executable",
             )
 
         try:
@@ -200,6 +553,7 @@ class CommandExecutor:
                 normalized_text=normalized,
                 message=f"Failed to launch {target.display_name}: {exc}",
                 error=str(exc),
+                launch_method="executable",
             )
 
         return CommandResult(
@@ -208,4 +562,5 @@ class CommandExecutor:
             command_name=target.name,
             normalized_text=normalized,
             message=f"Opened {target.display_name}.",
+            launch_method="executable",
         )

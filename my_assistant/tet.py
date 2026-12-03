@@ -212,7 +212,9 @@ class TetAssistant:
             if text:
                 print(f"Command heard: {text}", flush=True)
                 result = self.command_executor.execute(text)
-                if result.error:
+                if result.ambiguous:
+                    print(f"[COMMAND AMBIGUOUS] {result.message}", flush=True)
+                elif result.error:
                     print(f"[COMMAND ERROR] {result.message}", file=sys.stderr, flush=True)
                 else:
                     print(f"[COMMAND] {result.message}", flush=True)
@@ -253,6 +255,19 @@ class TetAssistant:
     def run(self):
         if not self.initialize_model():
             return
+
+        if not self.running or self._stop_event.is_set():
+            return
+
+        if hasattr(self.command_executor, "warmup"):
+            try:
+                self.command_executor.warmup()
+            except Exception as exc:
+                print(
+                    f"[WARNING] Application catalog warmup skipped: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
         if not self.running or self._stop_event.is_set():
             return

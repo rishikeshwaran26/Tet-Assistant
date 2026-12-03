@@ -29,14 +29,19 @@ Tet is a Windows desktop voice assistant prototype built with Python, PySide6, F
   - Reduced `DEFAULT_NO_REPEAT_NGRAM_SIZE` from `3` to `2` to prevent 2-token command repetitions (`"Open Chrome. Open Chrome"`, `"Open Calculator. Open Calculator"`), achieving **`9/9` clean** and **`9/9` noisy-tail** command accuracy while maintaining **`5/6` (`83.3%`)** wake recognition and **`0/2`** room-noise false triggers.
   - Updated `TetAssistant.process_segment()` and `_set_state(..., reset_listening_timer=False)` so empty/unintelligible speech segments during `LISTENING` keep listening until the existing 15-second timeout instead of returning prematurely to `IDLE` (**`14/14`** unit tests passing).
 
-### Phase 2.5 (Step 1B) — Universal Application Discovery Engine (Standalone)
+### Phase 2.5 (Step 1B & Step 2A) — Universal Application Discovery & Voice Launching
 - **Read-Only Multi-Source Discovery (`my_assistant/app_discovery.py`):** Builds an immutable, deduplicated `AppCatalog` using Windows COM and standard-library APIs with zero admin privileges and zero third-party packages:
   - Preserved core allowlist (`Google Chrome`, `Notepad`, `Calculator`) and curated Windows OS apps (`File Explorer`, `Task Manager`, `Control Panel`, etc.).
-  - `FOLDERID_AppsFolder` COM enumeration (`IShellItem2` + `PKEY_AppUserModel_ID`) discovering packaged Store/MSIX apps (`WhatsApp`, `Settings`, `Terminal`, `Paint`, `Snipping Tool`, etc.) with native `IApplicationActivationManager` AUMID activation support kept strictly decoupled from discovery.
+  - `FOLDERID_AppsFolder` COM enumeration (`IShellItem2` + `PKEY_AppUserModel_ID`) discovering packaged Store/MSIX apps (`WhatsApp`, `Settings`, `Terminal`, `Paint`, `Snipping Tool`, `Firefox`, etc.) with native `IApplicationActivationManager` AUMID activation.
   - User and All-Users Start Menu `.lnk` resolution via COM `IShellLinkW` (`ctypes`) with strict executable and argument validation.
   - Registry `App Paths` scanning across `HKCU` and `HKLM` (64-bit and 32-bit views), rejecting shell interpreters, `cmd.exe /c` command strings, missing targets, and direct `WindowsApps` access.
-- **Deduplication & Ambiguity Safety:** Merges duplicate discoveries by canonical executable/AUMID identity while flagging ambiguous aliases/multiple installations rather than picking arbitrarily.
-- **Current Status:** Standalone discovery module tested (`21/21` unit tests passing, live read-only scan cataloging `149` unique apps across `275` raw candidates with `0` errors); not yet wired into `tet.py` or voice command execution.
+- **Universal Voice Command Matching & Execution (`my_assistant/command_executor.py`, `my_assistant/tet.py`):**
+  - Supports launch verbs **`open`**, **`launch`**, **`start`**, and **`run`** against discovered `AppCatalog` display names, curated aliases, and safe space-collapsed spellings (`V.L.C.`, `What's App`), while preserving core Chrome/Notepad/Calculator commands and keeping `TetAssistant` startup responsive via background catalog warmup.
+  - **Ambiguity Safety:** Detects conflicting aliases/multiple installations (e.g., dual user + system `Visual Studio Code` installs or `Photos` providers) and refuses to guess silently, prompting the user to clarify (`[COMMAND AMBIGUOUS]`).
+  - **Dual Safe Launch Backends:** Launches Win32 desktop binaries via `subprocess.Popen(..., shell=False)` and packaged Windows apps via Win32 COM `IApplicationActivationManager::ActivateApplication` after pre-launch entry re-validation; blocks shell interpreters, unsafe arguments, URL schemes, and missing binaries without crashing Tet.
+- **Verification & Current Limitations:**
+  - Verified **`25/25`** unit tests passing (`tests/`) and **`9/9 (100.0%)`** baseline command accuracy on the 17-WAV benchmark (`5/6` wake phrases, `0` noise false triggers); live laptop discovery cataloged `150` unique valid apps (`92` Win32 `.exe` + `58` AUMID, `8` ambiguous aliases, `0` scan errors).
+  - *Limitations:* Whisper `COMMAND_INITIAL_PROMPT` (`tiny.en`) remains biased toward core commands (`Open Chrome. Open Notepad. Open Calculator.`); real-voice recognition on newly discovered third-party app names and interactive voice disambiguation for multi-install collisions (such as dual VS Code installs) require live physical testing and follow-up tuning.
 
 ## Project Structure
 
@@ -47,8 +52,8 @@ my_assistant/
 ├── audio_capture.py        # Single-stream Realtek microphone capture
 ├── wake_detector.py        # Speech segmentation & wake-phrase matching
 ├── hotkey_monitor.py       # 5-second Left Ctrl monitor (VK_LCONTROL)
-├── command_executor.py     # Safe allowlisted app launcher (shell=False)
-├── app_discovery.py        # Standalone Windows application discovery & AppCatalog
+├── command_executor.py     # Safe catalog-driven app matcher & dual launcher
+├── app_discovery.py        # Windows application discovery & AppCatalog builder
 ├── record_baseline_samples.py # Interactive 17-sample baseline WAV recorder
 ├── benchmark_baseline.py   # Offline segmenter + Whisper accuracy benchmark
 ├── ui/

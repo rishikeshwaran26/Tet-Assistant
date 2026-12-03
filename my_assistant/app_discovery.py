@@ -1100,7 +1100,10 @@ def _merge_entry(existing: CatalogEntry, candidate: CatalogEntry) -> CatalogEntr
         if alias not in merged_aliases:
             merged_aliases.append(alias)
 
-    keep_empty_args = primary.source in (SOURCE_CORE_BUILTIN, SOURCE_SYSTEM_CURATED)
+    keep_empty_args = (
+        primary.launch_method == "aumid"
+        or primary.source in (SOURCE_CORE_BUILTIN, SOURCE_SYSTEM_CURATED)
+    )
     merged_args = () if keep_empty_args else (primary.launch_args or secondary.launch_args)
 
     return CatalogEntry(
