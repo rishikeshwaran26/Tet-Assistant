@@ -29,6 +29,15 @@ Tet is a Windows desktop voice assistant prototype built with Python, PySide6, F
   - Reduced `DEFAULT_NO_REPEAT_NGRAM_SIZE` from `3` to `2` to prevent 2-token command repetitions (`"Open Chrome. Open Chrome"`, `"Open Calculator. Open Calculator"`), achieving **`9/9` clean** and **`9/9` noisy-tail** command accuracy while maintaining **`5/6` (`83.3%`)** wake recognition and **`0/2`** room-noise false triggers.
   - Updated `TetAssistant.process_segment()` and `_set_state(..., reset_listening_timer=False)` so empty/unintelligible speech segments during `LISTENING` keep listening until the existing 15-second timeout instead of returning prematurely to `IDLE` (**`14/14`** unit tests passing).
 
+### Phase 2.5 (Step 1B) — Universal Application Discovery Engine (Standalone)
+- **Read-Only Multi-Source Discovery (`my_assistant/app_discovery.py`):** Builds an immutable, deduplicated `AppCatalog` using Windows COM and standard-library APIs with zero admin privileges and zero third-party packages:
+  - Preserved core allowlist (`Google Chrome`, `Notepad`, `Calculator`) and curated Windows OS apps (`File Explorer`, `Task Manager`, `Control Panel`, etc.).
+  - `FOLDERID_AppsFolder` COM enumeration (`IShellItem2` + `PKEY_AppUserModel_ID`) discovering packaged Store/MSIX apps (`WhatsApp`, `Settings`, `Terminal`, `Paint`, `Snipping Tool`, etc.) with native `IApplicationActivationManager` AUMID activation support kept strictly decoupled from discovery.
+  - User and All-Users Start Menu `.lnk` resolution via COM `IShellLinkW` (`ctypes`) with strict executable and argument validation.
+  - Registry `App Paths` scanning across `HKCU` and `HKLM` (64-bit and 32-bit views), rejecting shell interpreters, `cmd.exe /c` command strings, missing targets, and direct `WindowsApps` access.
+- **Deduplication & Ambiguity Safety:** Merges duplicate discoveries by canonical executable/AUMID identity while flagging ambiguous aliases/multiple installations rather than picking arbitrarily.
+- **Current Status:** Standalone discovery module tested (`21/21` unit tests passing, live read-only scan cataloging `149` unique apps across `275` raw candidates with `0` errors); not yet wired into `tet.py` or voice command execution.
+
 ## Project Structure
 
 ```text
@@ -39,12 +48,14 @@ my_assistant/
 ├── wake_detector.py        # Speech segmentation & wake-phrase matching
 ├── hotkey_monitor.py       # 5-second Left Ctrl monitor (VK_LCONTROL)
 ├── command_executor.py     # Safe allowlisted app launcher (shell=False)
+├── app_discovery.py        # Standalone Windows application discovery & AppCatalog
 ├── record_baseline_samples.py # Interactive 17-sample baseline WAV recorder
 ├── benchmark_baseline.py   # Offline segmenter + Whisper accuracy benchmark
 ├── ui/
 │   ├── tet_ui.py           # Click-through taskbar visualizer & tray icon
 │   └── tet_ui_backup.py    # Original standalone UI prototype
 ├── tests/
+│   ├── test_app_discovery.py
 │   ├── test_baseline_tools.py
 │   └── test_command_executor.py
 ├── wifi/                   # Campus Wi-Fi & Sophos auto-login utilities
