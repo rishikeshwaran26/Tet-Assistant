@@ -1,0 +1,431 @@
+import os
+import sys
+import time
+import threading
+from pathlib import Path
+
+import numpy as np
+import sounddevice as sd
+
+from faster_whisper import WhisperModel
+
+from PySide6.QtCore import QObject, Signal
+from PySide6.QtWidgets import QApplication
+
+from ui.tet_ui import TetUI
+
+
+# ============================================================
+# PATHS
+# ============================================================
+
+BASE_DIR = Path(__file__).resolve().parent
+VENV = BASE_DIR / ".venv"
+
+CUDA_DLL_PATHS = [
+    VENV / "Lib" / "site-packages" / "nvidia" / "cublas" / "bin",
+    VENV / "Lib" / "site-packages" / "nvidia" / "cudnn" / "bin",
+    VENV / "Lib" / "site-packages" / "nvidia" / "cuda_nvrtc" / "bin",
+]
+
+for path in CUDA_DLL_PATHS:
+
+    if path.exists():
+
+        os.add_dll_directory(
+            str(path)
+        )
+
+os.environ["PATH"] = (
+    os.pathsep.join(
+        str(path)
+        for path in CUDA_DLL_PATHS
+        if path.exists()
+    )
+    + os.pathsep
+    + os.environ["PATH"]
+)
+
+
+# ============================================================
+# SETTINGS
+# ============================================================
+
+SAMPLE_RATE = 16000
+CHANNELS = 1
+CHUNK_SIZE = 1024
+
+SILENCE_THRESHOLD = 0.015
+SILENCE_DURATION = 1.0
+MAX_RECORDING_SECONDS = 8
+
+
+# ============================================================
+# SIGNALS
+# ============================================================
+
+class TetSignals(QObject):
+
+    audio_level = Signal(float)
+
+    state_changed = Signal(str)
+
+
+# ============================================================
+# TET ASSISTANT
+# ============================================================
+
+class TetAssistant:
+
+    def __init__(self, ui):
+
+        self.ui = ui
+
+        self.running = True
+
+        self.signals = TetSignals()
+
+        # Connect signals to UI
+        self.signals.audio_level.connect(
+            self.ui.set_audio_level
+        )
+
+        self.signals.state_changed.connect(
+            self.ui.set_state
+        )
+
+        # ─────────────────────────────
+        # LOAD WHISPER
+        # ─────────────────────────────
+
+        print()
+        print(
+            "Loading Whisper large-v3..."
+        )
+
+        self.model = WhisperModel(
+            "large-v3",
+            device="cuda",
+            compute_type="float16"
+        )
+
+        print(
+            "Whisper loaded."
+        )
+
+    # ========================================================
+    # LISTEN
+    # ========================================================
+
+    def listen(self):
+
+        frames = []
+
+        speech_started = False
+        silence_start = None
+
+        start_time = time.time()
+
+        self.signals.state_changed.emit(
+            "IDLE"
+        )
+
+        print()
+        print(
+            "Listening..."
+        )
+
+        with sd.InputStream(
+            samplerate=SAMPLE_RATE,
+            channels=CHANNELS,
+            dtype="float32",
+            blocksize=CHUNK_SIZE
+        ) as stream:
+
+            while self.running:
+
+                audio, overflowed = (
+                    stream.read(CHUNK_SIZE)
+                )
+
+                if overflowed:
+                    continue
+
+                samples = audio[:, 0]
+
+                rms = float(
+                    np.sqrt(
+                        np.mean(
+                            samples ** 2
+                        )
+                    )
+                )
+
+                # ─────────────────────
+                # UI AUDIO LEVEL
+                # ─────────────────────
+
+                level = min(
+                    rms * 12.0,
+                    1.0
+                )
+
+                self.signals.audio_level.emit(
+                    level
+                )
+
+                # ─────────────────────
+                # SPEECH START
+                # ─────────────────────
+
+                if rms > SILENCE_THRESHOLD:
+
+                    if not speech_started:
+
+                        speech_started = True
+
+                        print(
+                            "Speech detected..."
+                        )
+
+                        self.signals.state_changed.emit(
+                            "LISTENING"
+                        )
+
+                    silence_start = None
+
+                    frames.append(
+                        samples.copy()
+                    )
+
+                # ─────────────────────
+                # SILENCE
+                # ─────────────────────
+
+                else:
+
+                    if speech_started:
+
+                        frames.append(
+                            samples.copy()
+                        )
+
+                        if silence_start is None:
+
+                            silence_start = (
+                                time.time()
+                            )
+
+                        elif (
+                            time.time()
+                            - silence_start
+                            >= SILENCE_DURATION
+                        ):
+
+                            break
+
+                # ─────────────────────
+                # TIMEOUT
+                # ─────────────────────
+
+                if (
+                    time.time()
+                    - start_time
+                    >= MAX_RECORDING_SECONDS
+                ):
+
+                    break
+
+        # Reset audio visualization
+        self.signals.audio_level.emit(
+            0.0
+        )
+
+        if not speech_started:
+
+            return None
+
+        return np.concatenate(
+            frames
+        )
+
+    # ========================================================
+    # TRANSCRIBE
+    # ========================================================
+
+    def transcribe(self, audio):
+
+        print(
+            "Transcribing..."
+        )
+
+        self.signals.state_changed.emit(
+            "THINKING"
+        )
+
+        segments, info = (
+            self.model.transcribe(
+                audio,
+                language="en",
+                beam_size=5,
+                vad_filter=True
+            )
+        )
+
+        text = ""
+
+        for segment in segments:
+
+            text += segment.text
+
+        return text.strip()
+
+    # ========================================================
+    # WAKE WORD
+    # ========================================================
+
+    def check_wake_word(self, text):
+
+        text = text.lower().strip()
+
+        wake_words = [
+            "hey tet",
+            "hello tet",
+            "hey, tet",
+            "hello, tet",
+        ]
+
+        for wake_word in wake_words:
+
+            if wake_word in text:
+
+                command = (
+                    text
+                    .replace(
+                        wake_word,
+                        "",
+                        1
+                    )
+                    .strip()
+                )
+
+                return True, command
+
+        return False, ""
+
+    # ========================================================
+    # MAIN LOOP
+    # ========================================================
+
+    def run(self):
+
+        print()
+        print(
+            "================================"
+        )
+        print(
+            "          TET IS READY"
+        )
+        print(
+            "================================"
+        )
+        print()
+        print(
+            'Say "Hey Tet" or "Hello Tet"'
+        )
+        print()
+
+        while self.running:
+
+            audio = self.listen()
+
+            if audio is None:
+
+                continue
+
+            text = self.transcribe(
+                audio
+            )
+
+            if not text:
+
+                self.signals.state_changed.emit(
+                    "IDLE"
+                )
+
+                continue
+
+            print()
+            print(
+                "Heard:",
+                text
+            )
+
+            detected, command = (
+                self.check_wake_word(
+                    text
+                )
+            )
+
+            if detected:
+
+                print()
+                print(
+                    "Wake word detected!"
+                )
+
+                print(
+                    "Command:",
+                    command
+                    if command
+                    else "(none)"
+                )
+
+                print()
+
+            else:
+
+                print(
+                    "Wake word not detected."
+                )
+
+            self.signals.state_changed.emit(
+                "IDLE"
+            )
+
+            time.sleep(0.2)
+
+
+# ============================================================
+# MAIN
+# ============================================================
+
+def main():
+
+    app = QApplication(
+        sys.argv
+    )
+
+    ui = TetUI()
+
+    ui.show()
+
+    assistant = TetAssistant(
+        ui
+    )
+
+    worker = threading.Thread(
+        target=assistant.run,
+        daemon=True
+    )
+
+    worker.start()
+
+    sys.exit(
+        app.exec()
+    )
+
+
+if __name__ == "__main__":
+
+    main()

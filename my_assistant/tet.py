@@ -1,0 +1,324 @@
+import queue
+import sys
+import threading
+import time
+
+import numpy as np
+from PySide6.QtCore import QObject, Signal
+from PySide6.QtWidgets import QApplication
+
+from audio_capture import AudioCapture
+from hotkey_monitor import LeftCtrlMonitor
+from ui.tet_ui import TetUI
+from wake_detector import SpeechSegment, SpeechSegmenter, normalize_and_match_wake_phrase
+from whisper_loader import (
+    DEFAULT_COMPUTE_TYPE,
+    DEFAULT_DEVICE,
+    DEFAULT_MODEL_NAME,
+    load_whisper_model,
+)
+
+
+LISTENING_TIMEOUT_SECONDS = 15.0
+MAX_NO_SPEECH_PROB = 0.75
+
+
+# ============================================================
+# SIGNALS
+# ============================================================
+
+class TetSignals(QObject):
+
+    state_changed = Signal(str)
+    model_error = Signal(str)
+    hotkey_enabled = Signal(bool)
+
+
+# ============================================================
+# TET ASSISTANT
+# ============================================================
+
+class TetAssistant:
+
+    def __init__(
+        self,
+        ui: TetUI,
+        listening_timeout_seconds: float = LISTENING_TIMEOUT_SECONDS,
+        hotkey_monitor: LeftCtrlMonitor | None = None,
+    ):
+        self.ui = ui
+        self.running = True
+        self._stop_event = threading.Event()
+        self._state_lock = threading.Lock()
+        self.state = "LOADING"
+        self.model = None
+        self.listening_timeout_seconds = listening_timeout_seconds
+        self._listening_started_at: float | None = None
+        self._last_processed_segment_id = 0
+
+        self.signals = TetSignals()
+        self.signals.state_changed.connect(self.ui.set_state)
+        self.signals.model_error.connect(self._handle_model_error)
+
+        self.audio_capture = AudioCapture()
+        self.audio_capture.signals.audio_level.connect(self.ui.set_audio_level)
+        self.audio_capture.signals.error_occurred.connect(self._handle_audio_error)
+
+        self.segmenter = SpeechSegmenter(
+            preroll_provider=self.audio_capture.get_preroll_snapshot,
+        )
+
+        self.hotkey_monitor = hotkey_monitor or LeftCtrlMonitor(parent=self.ui)
+        self.signals.hotkey_enabled.connect(self.hotkey_monitor.set_enabled)
+        self.hotkey_monitor.holding_changed.connect(self._on_hotkey_holding_changed)
+        self.hotkey_monitor.hold_progress.connect(self._on_hotkey_progress)
+        self.hotkey_monitor.activated.connect(self._on_hotkey_activated)
+        self.hotkey_monitor.start()
+
+        self.ui.quit_requested.connect(self.stop)
+        self._set_state("LOADING")
+
+    def _set_state(self, new_state: str):
+        with self._state_lock:
+            self.state = new_state
+            if new_state == "LISTENING":
+                self._listening_started_at = time.monotonic()
+            elif new_state == "IDLE":
+                self._listening_started_at = None
+        self.signals.state_changed.emit(new_state)
+
+    def _handle_model_error(self, message: str):
+        print(f"[ERROR] {message}", file=sys.stderr, flush=True)
+
+    def _handle_audio_error(self, message: str):
+        print(f"[AUDIO ERROR] {message}", file=sys.stderr, flush=True)
+
+    def _on_hotkey_progress(self, progress: float):
+        with self._state_lock:
+            allow_update = self.state in ("IDLE", "ACTIVATING") or progress == 0.0
+        if allow_update:
+            self.ui.set_activation_progress(progress)
+
+    def _on_hotkey_holding_changed(self, holding: bool):
+        with self._state_lock:
+            current_state = self.state
+            if holding and current_state == "IDLE":
+                self.state = "ACTIVATING"
+                next_state = "ACTIVATING"
+            elif not holding and current_state == "ACTIVATING":
+                self.state = "IDLE"
+                self._listening_started_at = None
+                next_state = "IDLE"
+            else:
+                next_state = None
+
+        if next_state is not None:
+            if next_state == "IDLE":
+                self.ui.set_activation_progress(0.0)
+            self.signals.state_changed.emit(next_state)
+
+    def _on_hotkey_activated(self):
+        with self._state_lock:
+            if self.model is None or self.state not in ("IDLE", "ACTIVATING"):
+                return
+            self.state = "LISTENING"
+            self._listening_started_at = time.monotonic()
+
+        self.ui.set_activation_progress(0.0)
+        print("Left Ctrl held for 5s! Entering LISTENING.", flush=True)
+        self.signals.state_changed.emit("LISTENING")
+
+    def initialize_model(self) -> bool:
+        self._set_state("LOADING")
+
+        print()
+        print(
+            f"Loading Whisper {DEFAULT_MODEL_NAME} ({DEFAULT_DEVICE}, {DEFAULT_COMPUTE_TYPE}, local_files_only=True)..."
+        )
+
+        try:
+            self.model = load_whisper_model(
+                model_name=DEFAULT_MODEL_NAME,
+                device=DEFAULT_DEVICE,
+                compute_type=DEFAULT_COMPUTE_TYPE,
+                local_files_only=True,
+            )
+        except Exception as exc:
+            self.signals.model_error.emit(
+                f"Failed to load Whisper model '{DEFAULT_MODEL_NAME}': {exc}"
+            )
+            return False
+
+        print(f"Whisper {DEFAULT_MODEL_NAME} loaded.")
+        if self._stop_event.is_set():
+            return False
+        self._set_state("IDLE")
+        return True
+
+    def start_audio(self) -> bool:
+        if self._stop_event.is_set():
+            return False
+
+        self.segmenter.reset()
+        self.audio_capture.set_frame_callback(self.segmenter.process_frame)
+        ok = self.audio_capture.start()
+        if ok:
+            print(f"Microphone ready: {self.audio_capture.device_name}")
+        else:
+            self.audio_capture.set_frame_callback(None)
+            print(
+                f"Microphone unavailable: {self.audio_capture.last_error}",
+                file=sys.stderr,
+                flush=True,
+            )
+        return ok
+
+    def transcribe_audio(
+        self,
+        audio: np.ndarray,
+        initial_prompt: str | None = None,
+    ) -> str:
+        """Transcribe float32 16 kHz audio with the loaded Whisper model."""
+        if self.model is None or audio.size == 0:
+            return ""
+
+        kwargs = {
+            "language": "en",
+            "beam_size": 5,
+            "vad_filter": True,
+            "condition_on_previous_text": False,
+        }
+        if initial_prompt:
+            kwargs["initial_prompt"] = initial_prompt
+
+        segments, _info = self.model.transcribe(audio, **kwargs)
+
+        parts: list[str] = []
+        for segment in segments:
+            no_speech_prob = getattr(segment, "no_speech_prob", 0.0)
+            if no_speech_prob is not None and no_speech_prob > MAX_NO_SPEECH_PROB:
+                continue
+            text = segment.text.strip()
+            if text:
+                parts.append(text)
+
+        return " ".join(parts).strip()
+
+    def process_segment(self, segment: SpeechSegment):
+        """Process one queued audio segment according to the current assistant state."""
+        if segment.segment_id <= self._last_processed_segment_id:
+            return
+        self._last_processed_segment_id = segment.segment_id
+
+        with self._state_lock:
+            current_state = self.state
+
+        if current_state == "LISTENING":
+            self._set_state("THINKING")
+            text = self.transcribe_audio(segment.audio)
+            if self._stop_event.is_set():
+                return
+            if text:
+                print(f"Command heard: {text}", flush=True)
+            else:
+                print("Listening session ended (no intelligible speech).", flush=True)
+            self._set_state("IDLE")
+            return
+
+        if current_state not in ("IDLE", "ACTIVATING"):
+            return
+
+        # IDLE: transcribe silently without flashing THINKING on unrelated chatter.
+        text = self.transcribe_audio(
+            segment.audio,
+            initial_prompt="Hey Tet. Hello Tet.",
+        )
+        if self._stop_event.is_set() or not text:
+            return
+
+        print(f"Heard: {text}", flush=True)
+        detected, trailing = normalize_and_match_wake_phrase(text)
+        if detected:
+            print("Wake phrase detected! Entering LISTENING.", flush=True)
+            if trailing:
+                print(f"Trailing speech captured: {trailing}", flush=True)
+            self._set_state("LISTENING")
+
+    def stop(self):
+        self.running = False
+        self._stop_event.set()
+        self.signals.hotkey_enabled.emit(False)
+        self.hotkey_monitor.stop()
+        self.audio_capture.set_frame_callback(None)
+        self.segmenter.reset()
+        self.audio_capture.stop()
+
+    def run(self):
+        if not self.initialize_model():
+            return
+
+        if not self.running or self._stop_event.is_set():
+            return
+
+        self.start_audio()
+        self.signals.hotkey_enabled.emit(True)
+
+        print()
+        print("================================")
+        print("          TET IS READY")
+        print("================================")
+        print('Say "Hey Tet" or "Hello Tet", or hold Left Ctrl for 5s.')
+        print()
+
+        while self.running and not self._stop_event.is_set():
+            try:
+                segment = self.segmenter.utterance_queue.get(timeout=0.15)
+            except queue.Empty:
+                with self._state_lock:
+                    in_listening = self.state == "LISTENING"
+                    started_at = self._listening_started_at
+                if (
+                    in_listening
+                    and started_at is not None
+                    and (time.monotonic() - started_at) >= self.listening_timeout_seconds
+                ):
+                    print("Listening timeout reached. Returning to IDLE.", flush=True)
+                    self._set_state("IDLE")
+                continue
+
+            if not self.running or self._stop_event.is_set():
+                break
+
+            self.process_segment(segment)
+
+
+# ============================================================
+# MAIN
+# ============================================================
+
+def main():
+    app = QApplication(sys.argv)
+    ui = TetUI()
+    ui.show()
+
+    assistant = TetAssistant(ui)
+
+    worker = threading.Thread(
+        target=assistant.run,
+        name="TetAssistantWorker",
+        daemon=True,
+    )
+
+    def _on_quit():
+        assistant.stop()
+        if worker.is_alive():
+            worker.join(timeout=2.0)
+
+    app.aboutToQuit.connect(_on_quit)
+    worker.start()
+
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
