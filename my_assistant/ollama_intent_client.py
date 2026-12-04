@@ -1,0 +1,247 @@
+"""Local-only HTTP client for Ollama structured JSON intent classification."""
+
+from dataclasses import dataclass
+import json
+import time
+from typing import Any, Callable, Literal
+import urllib.error
+from urllib.parse import urlparse
+import urllib.request
+
+from intent_schemas import (
+    INTENT_JSON_SCHEMA,
+    IntentPrediction,
+    parse_and_validate_intent_payload,
+)
+
+
+DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
+DEFAULT_OLLAMA_MODEL = "qwen3.5:4b"
+DEFAULT_OLLAMA_TIMEOUT_S = 10.0
+DEFAULT_NUM_CTX = 2048
+DEFAULT_NUM_PREDICT = 160
+DEFAULT_KEEP_ALIVE = "10m"
+
+_ALLOWED_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+
+OllamaErrorKind = Literal[
+    "none",
+    "unavailable",
+    "timeout",
+    "http_error",
+    "invalid_json",
+    "invalid_schema",
+    "model_error",
+]
+
+
+@dataclass(frozen=True)
+class OllamaClientResult:
+    """Result of a local Ollama structured intent classification call."""
+
+    ok: bool
+    prediction: IntentPrediction | None = None
+    raw_text: str | None = None
+    error: str | None = None
+    error_kind: OllamaErrorKind = "none"
+    latency_ms: float = 0.0
+
+
+def _validate_local_ollama_url(base_url: str) -> str:
+    cleaned = base_url.strip().rstrip("/")
+    parsed = urlparse(cleaned)
+    if parsed.scheme != "http" or (parsed.hostname or "").lower() not in _ALLOWED_LOOPBACK_HOSTS:
+        raise ValueError(
+            f"Refusing non-local Ollama URL '{base_url}'. Only local loopback HTTP endpoints are allowed."
+        )
+    return cleaned
+
+
+class OllamaIntentClient:
+    """Communicates exclusively with a local Ollama server over HTTP JSON."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str = DEFAULT_OLLAMA_BASE_URL,
+        model: str = DEFAULT_OLLAMA_MODEL,
+        timeout_s: float = DEFAULT_OLLAMA_TIMEOUT_S,
+        num_ctx: int = DEFAULT_NUM_CTX,
+        num_predict: int = DEFAULT_NUM_PREDICT,
+        keep_alive: str = DEFAULT_KEEP_ALIVE,
+        opener_fn: Callable[[urllib.request.Request, float], Any] | None = None,
+    ):
+        self.base_url = _validate_local_ollama_url(base_url)
+        self.model = model
+        self.timeout_s = max(0.5, float(timeout_s))
+        self.num_ctx = int(num_ctx)
+        self.num_predict = int(num_predict)
+        self.keep_alive = keep_alive
+        self._opener = opener_fn or (
+            lambda req, timeout: urllib.request.urlopen(req, timeout=timeout)
+        )
+
+    def is_available(self, *, timeout_s: float = 2.0) -> tuple[bool, list[str], str | None]:
+        """Check whether the local Ollama server is reachable and list installed models."""
+        req = urllib.request.Request(f"{self.base_url}/api/tags", method="GET")
+        try:
+            with self._opener(req, timeout_s) as resp:
+                body = resp.read().decode("utf-8")
+            data = json.loads(body)
+            models = [
+                str(m.get("name", ""))
+                for m in data.get("models", [])
+                if isinstance(m, dict) and m.get("name")
+            ]
+            return True, models, None
+        except TimeoutError as exc:
+            return False, [], f"Ollama health check timed out: {exc}"
+        except (urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
+            return False, [], f"Ollama unavailable: {exc}"
+
+    def classify_intent(
+        self,
+        utterance: str,
+        *,
+        system_prompt: str,
+        model: str | None = None,
+        timeout_s: float | None = None,
+    ) -> OllamaClientResult:
+        """Request a deterministic temperature=0 structured JSON intent from local Ollama."""
+        cleaned_utterance = utterance.strip()
+        if not cleaned_utterance:
+            return OllamaClientResult(
+                ok=False,
+                error="Empty utterance",
+                error_kind="invalid_schema",
+            )
+
+        payload: dict[str, Any] = {
+            "model": model or self.model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": cleaned_utterance},
+            ],
+            "stream": False,
+            "think": False,
+            "format": INTENT_JSON_SCHEMA,
+            "options": {
+                "temperature": 0.0,
+                "num_predict": self.num_predict,
+                "num_ctx": self.num_ctx,
+            },
+            "keep_alive": self.keep_alive,
+        }
+
+        req = urllib.request.Request(
+            f"{self.base_url}/api/chat",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        effective_timeout = self.timeout_s if timeout_s is None else max(0.5, float(timeout_s))
+        t0 = time.perf_counter()
+
+        try:
+            with self._opener(req, effective_timeout) as resp:
+                raw_body = resp.read().decode("utf-8")
+        except TimeoutError as exc:
+            return OllamaClientResult(
+                ok=False,
+                error=f"Ollama request timed out after {effective_timeout:.1f}s: {exc}",
+                error_kind="timeout",
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+        except urllib.error.HTTPError as exc:
+            return OllamaClientResult(
+                ok=False,
+                error=f"Ollama HTTP {exc.code}: {exc.reason}",
+                error_kind="http_error",
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+        except urllib.error.URLError as exc:
+            reason = getattr(exc, "reason", exc)
+            if isinstance(reason, TimeoutError):
+                return OllamaClientResult(
+                    ok=False,
+                    error=f"Ollama request timed out: {reason}",
+                    error_kind="timeout",
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+            return OllamaClientResult(
+                ok=False,
+                error=f"Ollama server unavailable: {reason}",
+                error_kind="unavailable",
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+        except OSError as exc:
+            return OllamaClientResult(
+                ok=False,
+                error=f"Ollama connection error: {exc}",
+                error_kind="unavailable",
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+
+        try:
+            envelope = json.loads(raw_body)
+        except json.JSONDecodeError as exc:
+            return OllamaClientResult(
+                ok=False,
+                raw_text=raw_body,
+                error=f"Invalid JSON envelope from Ollama: {exc}",
+                error_kind="invalid_json",
+                latency_ms=latency_ms,
+            )
+
+        if not isinstance(envelope, dict):
+            return OllamaClientResult(
+                ok=False,
+                raw_text=raw_body,
+                error="Ollama response envelope must be a JSON object",
+                error_kind="invalid_json",
+                latency_ms=latency_ms,
+            )
+
+        if envelope.get("error"):
+            return OllamaClientResult(
+                ok=False,
+                raw_text=raw_body,
+                error=f"Ollama model error: {envelope['error']}",
+                error_kind="model_error",
+                latency_ms=latency_ms,
+            )
+
+        message_obj = envelope.get("message")
+        content = message_obj.get("content") if isinstance(message_obj, dict) else None
+        if not isinstance(content, str) or not content.strip():
+            return OllamaClientResult(
+                ok=False,
+                raw_text=raw_body,
+                error="Missing message.content in Ollama response",
+                error_kind="invalid_schema",
+                latency_ms=latency_ms,
+            )
+
+        prediction, schema_err = parse_and_validate_intent_payload(content)
+        if prediction is None:
+            kind: OllamaErrorKind = (
+                "invalid_json"
+                if schema_err and schema_err.startswith("Malformed JSON")
+                else "invalid_schema"
+            )
+            return OllamaClientResult(
+                ok=False,
+                raw_text=content,
+                error=schema_err,
+                error_kind=kind,
+                latency_ms=latency_ms,
+            )
+
+        return OllamaClientResult(
+            ok=True,
+            prediction=prediction,
+            raw_text=content,
+            latency_ms=latency_ms,
+        )

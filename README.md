@@ -57,6 +57,14 @@ Tet is a Windows desktop voice assistant prototype built with Python, PySide6, F
     - Existing wake-word and application commands.
   - *Limitations:* Numbered desktop switching steps sequentially using `Ctrl+Win+Left/Right` verified against Explorer registry state because undocumented `IVirtualDesktopManagerInternal` COM IIDs returned `E_NOTIMPL` on Windows 11 build `26300`. `"Minimize all windows"` remains intentionally deferred, and multi-window/multi-install conflicts prompt the user to clarify rather than guessing.
 
+### Phase 3 (Step 2) — Isolated Natural-Language Intent Recognition (Not Yet Live-Integrated)
+- **Structured Intent Schema (`my_assistant/intent_schemas.py`):** Defines `IntentType` (`OPEN_APPLICATION`, `CLOSE_APPLICATION`, `MINIMIZE_WINDOW`, `MAXIMIZE_WINDOW`, `RESTORE_WINDOW`, `SWITCH_APPLICATION`, `SHOW_TASK_VIEW`, `SWITCH_VIRTUAL_DESKTOP`, `NEXT_VIRTUAL_DESKTOP`, `PREVIOUS_VIRTUAL_DESKTOP`, `GENERAL_CONVERSATION`, `UNKNOWN`), `INTENT_JSON_SCHEMA`, and strict `parse_and_validate_intent_payload()` checks.
+- **Local-Only Ollama Client (`my_assistant/ollama_intent_client.py`):** Communicates exclusively with `http://127.0.0.1:11434/api/chat` (`qwen3.5:4b`, `temperature=0.0`, `think=False`, `num_ctx=2048`, structured `format` JSON schema, configurable timeouts), handling server unavailable, timeouts, HTTP/model errors, and malformed JSON cleanly without external cloud calls or extra dependencies.
+- **Safety-Gated Intent Router (`my_assistant/intent_router.py`):** Builds sanitized `AppCatalog` prompts (never exposing filesystem paths), validates predictions deterministically (blocking shell/bulk requests, low-confidence `< 0.70` results, ambiguous apps, and protected OS targets, gating `CLOSE_APPLICATION` behind `requires_confirmation=True`, and isolating `GENERAL_CONVERSATION` / `UNKNOWN` from actions), and never executes commands directly.
+- **Verification & Limitations:**
+  - Verified **`8/8`** mocked offline unit tests + **`1/1`** live `qwen3.5:4b` Ollama integration test across all 8 test phrases (`tests/test_intent_recognition.py`), and verified `qwen3.5:4b` (`3.1 GB`, `100% GPU`, `num_ctx=2048`) coexisting with Faster-Whisper `tiny.en` on the RTX 5050 Laptop GPU (`6032 MiB / 8151 MiB` VRAM used, `~5.87 s` initial load/first-call latency, `~1.45 s` subsequent average).
+  - *Limitations:* Intentionally **not** wired into `my_assistant/tet.py` or `my_assistant/command_executor.py` yet (integration is Step 3); requires local Ollama running with `qwen3.5:4b` for AI intent classification; model-reported confidence is treated as an uncalibrated signal gated by deterministic Python validation.
+
 ## Project Structure
 
 ```text
@@ -70,6 +78,9 @@ my_assistant/
 ├── app_discovery.py              # Windows application discovery & AppCatalog builder
 ├── window_controller.py          # Win32 EnumWindows inspector, WM_CLOSE & async window controller
 ├── virtual_desktop_controller.py # Windows 11 virtual desktop state reader & SendInput controller
+├── intent_schemas.py             # Phase 3 structured intent types & JSON schema validator
+├── ollama_intent_client.py       # Phase 3 local-only Ollama HTTP JSON client
+├── intent_router.py              # Phase 3 safety-gated natural-language intent router
 ├── record_baseline_samples.py    # Interactive 17-sample baseline WAV recorder
 ├── benchmark_baseline.py         # Offline segmenter + Whisper accuracy benchmark
 ├── ui/
@@ -79,6 +90,7 @@ my_assistant/
 │   ├── test_app_discovery.py
 │   ├── test_baseline_tools.py
 │   ├── test_command_executor.py
+│   ├── test_intent_recognition.py
 │   ├── test_virtual_desktop_controller.py
 │   └── test_window_controller.py
 ├── wifi/                   # Campus Wi-Fi & Sophos auto-login utilities
