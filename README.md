@@ -29,7 +29,7 @@ Tet is a Windows desktop voice assistant prototype built with Python, PySide6, F
   - Reduced `DEFAULT_NO_REPEAT_NGRAM_SIZE` from `3` to `2` to prevent 2-token command repetitions (`"Open Chrome. Open Chrome"`, `"Open Calculator. Open Calculator"`), achieving **`9/9` clean** and **`9/9` noisy-tail** command accuracy while maintaining **`5/6` (`83.3%`)** wake recognition and **`0/2`** room-noise false triggers.
   - Updated `TetAssistant.process_segment()` and `_set_state(..., reset_listening_timer=False)` so empty/unintelligible speech segments during `LISTENING` keep listening until the existing 15-second timeout instead of returning prematurely to `IDLE` (**`14/14`** unit tests passing).
 
-### Phase 2.5 (Steps 1B–2C+) — Universal Discovery, Window Management & Virtual Desktop Control
+### Phase 2.5 (Steps 1B–2C+) — COMPLETE: Universal Discovery, Window Management & Virtual Desktop Control
 - **Read-Only Multi-Source Discovery (`my_assistant/app_discovery.py`):** Builds an immutable, deduplicated `AppCatalog` using Windows COM and standard-library APIs with zero admin privileges and zero third-party packages (`core_builtin`, `system_curated`, `FOLDERID_AppsFolder`, Start Menu `.lnk` via COM `IShellLinkW`, and 32/64-bit Registry `App Paths`).
 - **Command Recognition Tuning (`my_assistant/whisper_loader.py`):** Expanded `COMMAND_INITIAL_PROMPT` (`"Open Chrome. Open Notepad. Open Calculator. Launch VLC. Start WhatsApp. Open Visual Studio Code. Open VS Code. Close Firefox. Exit Settings. Minimize Chrome. Maximize Notepad. Restore Calculator. Switch to Chrome. Show desktops. Show Task View. Switch to desktop 1. Next desktop. Previous desktop."`) while keeping CUDA `tiny.en`, `9/9 (100.0%)` clean and noisy-tail baseline accuracy, `0` noise hallucinations, and untouched general English transcription.
 - **Universal Voice Launching (`my_assistant/command_executor.py`, `my_assistant/tet.py`):**
@@ -43,8 +43,19 @@ Tet is a Windows desktop voice assistant prototype built with Python, PySide6, F
   - Supports **`Show desktops`** / **`Show Task View`** (`Win+Tab`), **`Next desktop`** (`Ctrl+Win+Right`), **`Previous desktop`** (`Ctrl+Win+Left`), and **`Switch to desktop <N>`** (any valid desktop index `1..N`, parsed before app/window matching so desktop commands never trigger application window switching).
   - Enumerates exact ordered desktop GUIDs (`VirtualDesktopIDs`) and active desktop (`CurrentVirtualDesktop`) read-only from `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops`, validates bounds before sending atomic `SendInput` shell hotkeys, verifies the resulting active desktop, and never creates or deletes virtual desktops.
 - **Verification & Current Limitations:**
-  - Verified **`43/43`** unit tests passing (`tests/`, Win32 APIs and registry/SendInput controller hooks mocked in unit tests) and **`9/9 (100.0%)`** baseline command accuracy on the 17-WAV benchmark (`5/6` wake phrases, `0` noise false triggers).
-  - *Limitations:* Live microphone and physical Windows 11 desktop verification of the updated Whisper prompt, virtual desktop commands, and remaining Step 2C window checks awaits manual user testing; numbered desktop switching steps sequentially using `Ctrl+Win+Left/Right` verified against Explorer registry state because undocumented `IVirtualDesktopManagerInternal` COM IIDs returned `E_NOTIMPL` on Windows 11 build `26300`. `"Minimize all windows"` remains intentionally deferred.
+  - **Automated Tests & Offline Benchmarks:** Verified **`43/43`** unit tests passing (`tests/`, Win32 window/registry/`SendInput` controller hooks mocked in unit tests) and **`9/9 (100.0%)`** baseline command accuracy on the 17-WAV benchmark (`5/6` wake phrases, `0` noise false triggers).
+  - **Physical Verification (Windows 11 Laptop — Verified):**
+    - Universal application launching.
+    - Application closing.
+    - Minimize, maximize, restore, and switch application windows.
+    - Multiple-window ambiguity protection.
+    - Rejection of unsupported bulk window commands.
+    - Windows Task View control.
+    - Virtual Desktop numbered switching.
+    - Next and previous desktop switching.
+    - Updated Whisper command recognition.
+    - Existing wake-word and application commands.
+  - *Limitations:* Numbered desktop switching steps sequentially using `Ctrl+Win+Left/Right` verified against Explorer registry state because undocumented `IVirtualDesktopManagerInternal` COM IIDs returned `E_NOTIMPL` on Windows 11 build `26300`. `"Minimize all windows"` remains intentionally deferred, and multi-window/multi-install conflicts prompt the user to clarify rather than guessing.
 
 ## Project Structure
 
