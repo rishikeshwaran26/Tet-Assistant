@@ -8,7 +8,7 @@ Tet is a Windows desktop voice assistant prototype built with Python, PySide6, F
 - **GPU Speech Recognition:** Loads cached `Systran/faster-whisper-tiny.en` on CUDA (`float16`, `local_files_only=True`) in a background worker thread without freezing the UI (`my_assistant/whisper_loader.py`).
 - **Central Taskbar Visualizer & System Tray:** Click-through translucent overlay centered along the Windows taskbar with distinct visual states (`LOADING`, `IDLE`, `ACTIVATING`, `LISTENING`, `THINKING`) and a system tray **Status / Quit** menu (`my_assistant/ui/tet_ui.py`).
 - **Single-Stream Microphone Capture:** Persistent `16 kHz` mono `float32` `sounddevice.InputStream` on the Realtek microphone with a `0.7 s` rolling pre-roll buffer and live RMS audio levels (`my_assistant/audio_capture.py`).
-- **Wake Phrase Detection:** Adaptive RMS `SpeechSegmenter` (`0.0008` quiet-room base floor / `4.0x` noise-floor multiplier, `min_speech_chunks=2`, `0.9 s` trailing silence) paired with word-boundary `"Hey Tet"` / `"Hello Tet"` matching (`my_assistant/wake_detector.py`).
+- **Wake Phrase Detection:** Adaptive RMS `SpeechSegmenter` (`0.0008` quiet-room base floor / `4.0x` noise-floor multiplier, `min_speech_chunks=2`, `0.9 s` trailing silence) paired with `"Hey Tet"`, `"Hello Tet"`, and standalone `"Tet"` matching (rejecting `"Tet"` inside unrelated speech) (`my_assistant/wake_detector.py`).
 - **Left Ctrl Activation:** Holding Left Ctrl continuously for `5.0 s` (via Win32 `GetAsyncKeyState(0xA2)`) activates `LISTENING` and remains active after the key is released (`my_assistant/hotkey_monitor.py`).
 
 ### Phase 2 (Steps 2–C) — Safe Command Execution, Segmentation & Decoding Tuning
@@ -65,8 +65,8 @@ Tet is a Windows desktop voice assistant prototype built with Python, PySide6, F
 - **Ollama Startup Requirements:**
   - Start the local Ollama service before launching Tet so natural-language intent fallback is available (`ollama list` should include `qwen3.5:4b`; if Ollama is not running, Tet falls back cleanly to Phase 2.5 deterministic commands).
 - **Verification & Current Limitations:**
-  - **Automated & Live Ollama Tests:** Verified **`56/56`** tests passing (`tests/`, including mocked `Phase3Step3PipelineIntegrationTests`, `IntentRecognitionUnitTests`, and live `qwen3.5:4b` tests across all 8 natural-language phrases in `OllamaQwenLiveIntegrationTests` and `Phase3Step3PipelineIntegrationTests`). Measured `qwen3.5:4b` (`3.1 GB`, `100% GPU`, `num_ctx=2048`) alongside Faster-Whisper `tiny.en` on the RTX 5050 Laptop GPU (`6032 MiB / 8151 MiB` VRAM used, `~5.87 s` initial reload latency, `~1.45 s` subsequent average).
-  - *Limitations:* Live microphone and physical laptop end-to-end verification of Phase 3 Step 3 (natural-language voice commands, `"Yes"`/`"No"` close confirmation, and conversational replies) awaits manual user testing; no TTS or multi-turn conversation memory is active yet.
+  - **Automated & Live Ollama Tests:** Verified **`58/58`** tests passing (`tests/`, including standalone `"Tet"` / `"Hey Tet"` / `"Hello Tet"` wake-word unit and `TetAssistant` integration tests, mocked `Phase3Step3PipelineIntegrationTests`, `IntentRecognitionUnitTests`, and live `qwen3.5:4b` tests across all 8 natural-language phrases) plus `9/9 (100.0%)` 17-WAV baseline command accuracy (`5/6` wake phrases, `0` noise false triggers). Measured `qwen3.5:4b` (`3.1 GB`, `100% GPU`, `num_ctx=2048`) alongside Faster-Whisper `tiny.en` on the RTX 5050 Laptop GPU (`6032 MiB / 8151 MiB` VRAM used, `~5.87 s` initial reload latency, `~1.45 s` subsequent average).
+  - *Limitations:* Live microphone and physical laptop end-to-end verification of Phase 3 Step 3 and standalone `"Tet"` wake activation awaits manual user testing; no TTS or multi-turn conversation memory is active yet.
 
 ## Project Structure
 

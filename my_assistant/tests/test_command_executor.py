@@ -1547,6 +1547,112 @@ class Phase3Step3PipelineIntegrationTests(unittest.TestCase):
             self.assertFalse(r8.executed, r8)
             self.assertEqual(r8.command_name, "general_conversation")
 
+    def test_standalone_tet_wake_phrase_activates_listening_and_processes_nl_command(self):
+        import json
+        from intent_router import IntentRouter
+        from ollama_intent_client import OllamaIntentClient
+
+        class _FakeResp:
+            def __init__(self, content: dict):
+                self._raw = json.dumps({"message": {"content": json.dumps(content)}}).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            raw_catalog, paths = _build_mock_catalog(Path(tmp))
+            single_entries = tuple(
+                e for e in raw_catalog.entries if e.executable_path != paths["vscode_sys"]
+            )
+            vscode_entry = next(
+                e for e in single_entries if e.executable_path == paths["vscode_user"]
+            )
+            alias_idx = dict(raw_catalog.alias_index)
+            for k in ("visual studio code", "vs code", "vscode"):
+                alias_idx[k] = (vscode_entry,)
+            catalog = type(raw_catalog)(
+                entries=single_entries,
+                alias_index=alias_idx,
+                rejected_entries=raw_catalog.rejected_entries,
+                stats=raw_catalog.stats,
+            )
+
+            popen_calls = []
+            router = IntentRouter(
+                client=OllamaIntentClient(
+                    opener_fn=lambda _r, _t: _FakeResp(
+                        {
+                            "intent": "OPEN_APPLICATION",
+                            "target": "Visual Studio Code",
+                            "desktop_number": None,
+                            "confidence": 0.95,
+                            "needs_clarification": False,
+                            "reply": "Opening Visual Studio Code.",
+                        }
+                    ),
+                    cooldown_s=0.0,
+                ),
+                catalog=catalog,
+            )
+            executor = CommandExecutor(
+                catalog=catalog,
+                popen_fn=lambda args, **kw: popen_calls.append(args),
+                file_exists_fn=lambda _p: True,
+                intent_router=router,
+            )
+            fake_ui = _FakeUI()
+            assistant = TetAssistant(
+                ui=fake_ui,
+                hotkey_monitor=_FakeHotkeyMonitor(),
+                command_executor=executor,
+            )
+            assistant._set_state("IDLE")
+
+            transcripts = iter(
+                [
+                    "Tet holiday is nice.",
+                    "Tet.",
+                    "I want to practise Python. Open my coding environment.",
+                    "Hey Tet.",
+                    "Open Notepad.",
+                    "Hello Tet.",
+                    "Open Chrome.",
+                ]
+            )
+            assistant.transcribe_audio = lambda _a, initial_prompt=None: next(transcripts)
+
+            # 1. Embedded 'Tet' in unrelated speech does NOT wake Tet
+            assistant.process_segment(SpeechSegment(1, np.zeros(1600, dtype=np.float32), 4, 0.1, 0.1))
+            self.assertEqual(assistant.state, "IDLE")
+
+            # 2. Standalone 'Tet.' enters LISTENING -> NL command via IntentRouter -> IDLE
+            assistant.process_segment(SpeechSegment(2, np.zeros(1600, dtype=np.float32), 4, 0.1, 0.1))
+            self.assertEqual(assistant.state, "LISTENING")
+            assistant.process_segment(SpeechSegment(3, np.zeros(1600, dtype=np.float32), 4, 0.1, 0.1))
+            self.assertEqual(assistant.state, "IDLE")
+            self.assertIn("code.exe", popen_calls[0][0].lower())
+
+            # 3. 'Hey Tet.' and 'Hello Tet.' continue to work
+            assistant.process_segment(SpeechSegment(4, np.zeros(1600, dtype=np.float32), 4, 0.1, 0.1))
+            self.assertEqual(assistant.state, "LISTENING")
+            assistant.process_segment(SpeechSegment(5, np.zeros(1600, dtype=np.float32), 4, 0.1, 0.1))
+            self.assertEqual(assistant.state, "IDLE")
+            self.assertIn("notepad.exe", popen_calls[1][0].lower())
+
+            assistant.process_segment(SpeechSegment(6, np.zeros(1600, dtype=np.float32), 4, 0.1, 0.1))
+            self.assertEqual(assistant.state, "LISTENING")
+            assistant.process_segment(SpeechSegment(7, np.zeros(1600, dtype=np.float32), 4, 0.1, 0.1))
+            self.assertEqual(assistant.state, "IDLE")
+            self.assertIn("chrome.exe", popen_calls[2][0].lower())
+
+            assistant.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

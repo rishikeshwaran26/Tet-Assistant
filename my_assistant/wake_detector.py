@@ -23,20 +23,27 @@ WAKE_PHRASE_PATTERN = re.compile(
     r"(?:^|\b)(?:hey|hello)(?:[\s,.:;!?-]+)tet(?:\b|$)",
     re.IGNORECASE,
 )
+STANDALONE_TET_PATTERN = re.compile(
+    r"^[,.:;!?-]*tet[,.:;!?-]*$",
+    re.IGNORECASE,
+)
 
 
 def normalize_and_match_wake_phrase(text: str) -> tuple[bool, str]:
-    """Match 'Hey Tet' or 'Hello Tet' on word boundaries and extract trailing text."""
+    """Match 'Hey Tet', 'Hello Tet', or standalone 'Tet' and extract trailing text."""
     cleaned = " ".join(text.strip().split())
     if not cleaned:
         return False, ""
 
     match = WAKE_PHRASE_PATTERN.search(cleaned)
-    if match is None:
-        return False, ""
+    if match is not None:
+        trailing = cleaned[match.end():].lstrip(" ,.:;!?-\t\n")
+        return True, trailing
 
-    trailing = cleaned[match.end():].lstrip(" ,.:;!?-\t\n")
-    return True, trailing
+    if STANDALONE_TET_PATTERN.fullmatch(cleaned) is not None:
+        return True, ""
+
+    return False, ""
 
 
 @dataclass

@@ -223,6 +223,44 @@ class BaselineToolsTests(unittest.TestCase):
         self.assertFalse(captured_kwargs["condition_on_previous_text"])
         self.assertEqual(captured_kwargs["initial_prompt"], COMMAND_INITIAL_PROMPT)
 
+    def test_wake_phrase_matching_supports_tet_hey_tet_hello_tet_and_rejects_embedded(self):
+        from wake_detector import normalize_and_match_wake_phrase
+
+        for phrase in (
+            "Tet",
+            "Tet.",
+            "Tet!",
+            "Tet?",
+            "  tet... ",
+            "Hey Tet",
+            "Hey Tet.",
+            "Hello Tet",
+            "Hello Tet!",
+        ):
+            matched, trailing = normalize_and_match_wake_phrase(phrase)
+            self.assertTrue(matched, f"Expected wake match for {phrase!r}")
+            self.assertEqual(trailing, "")
+
+        matched_trail, trailing = normalize_and_match_wake_phrase("Hey, Tet, open Chrome.")
+        self.assertTrue(matched_trail)
+        self.assertEqual(trailing, "open Chrome.")
+
+        for non_wake in (
+            "",
+            "   ",
+            "Tet holiday is nice.",
+            "I said Tet earlier.",
+            "What is Tet?",
+            "Look at that tetris game.",
+            "testing",
+            "open tet",
+            "Hey there",
+            "Hello world",
+        ):
+            matched, trailing = normalize_and_match_wake_phrase(non_wake)
+            self.assertFalse(matched, f"Unexpected wake match for {non_wake!r}")
+            self.assertEqual(trailing, "")
+
 
 if __name__ == "__main__":
     unittest.main()
