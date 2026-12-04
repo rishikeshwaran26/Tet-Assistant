@@ -1653,6 +1653,112 @@ class Phase3Step3PipelineIntegrationTests(unittest.TestCase):
 
             assistant.stop()
 
+    def test_dual_vscode_installs_disambiguation_in_executor_and_intent_router(self):
+        import json
+        from intent_router import IntentRouter, build_intent_system_prompt
+        from ollama_intent_client import OllamaIntentClient
+
+        class _FakeResp:
+            def __init__(self, content: dict):
+                self._raw = json.dumps({"message": {"content": json.dumps(content)}}).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vscode_user = _touch_exe(root / "Users" / "rishi" / "AppData" / "Local" / "Programs" / "Microsoft VS Code" / "Code.exe")
+            vscode_sys = _touch_exe(root / "Program Files" / "Microsoft VS Code" / "Code.exe")
+            chrome_exe = _touch_exe(root / "Google" / "Chrome" / "Application" / "chrome.exe")
+
+            engine = AppDiscoveryEngine(
+                core_provider=lambda: [("core:chrome", "Google Chrome", (chrome_exe,), ("chrome", "google chrome"))],
+                system_provider=lambda: [],
+                apps_folder_scanner=lambda: (
+                    [RawAppsFolderItem("Visual Studio Code", "Microsoft.VisualStudioCode", str(vscode_user))],
+                    [],
+                ),
+                start_menu_scanner=lambda: (
+                    [
+                        (SOURCE_START_MENU_COMMON, RawShortcutInfo(root / "Visual Studio Code.lnk", "Visual Studio Code", str(vscode_sys), "")),
+                    ],
+                    [],
+                ),
+                app_paths_scanner=lambda: ([], []),
+            )
+            catalog = engine.discover(use_cache=False)
+
+            prompt = build_intent_system_prompt(catalog)
+            self.assertIn("Visual Studio Code (User install, System install)", prompt)
+
+            responses = iter(
+                [
+                    {
+                        "intent": "OPEN_APPLICATION",
+                        "target": "Visual Studio Code",
+                        "desktop_number": None,
+                        "confidence": 0.95,
+                        "needs_clarification": False,
+                        "reply": "Opening Visual Studio Code.",
+                    },
+                    {
+                        "intent": "OPEN_APPLICATION",
+                        "target": "Visual Studio Code user install",
+                        "desktop_number": None,
+                        "confidence": 0.95,
+                        "needs_clarification": False,
+                        "reply": "Opening User install of Visual Studio Code.",
+                    },
+                ]
+            )
+            popen_calls = []
+            executor = CommandExecutor(
+                catalog=catalog,
+                popen_fn=lambda args, **kw: popen_calls.append(args),
+                file_exists_fn=lambda _p: True,
+                intent_router=IntentRouter(
+                    client=OllamaIntentClient(
+                        opener_fn=lambda _r, _t: _FakeResp(next(responses)),
+                        cooldown_s=0.0,
+                    ),
+                    catalog=catalog,
+                ),
+            )
+
+            # 1. Ambiguous NL & direct requests refuse with distinct User/System labels (no guessing)
+            r_nl_amb = executor.execute("Open my coding environment.")
+            self.assertFalse(r_nl_amb.executed)
+            self.assertTrue(r_nl_amb.ambiguous)
+            self.assertIn("User install", r_nl_amb.message)
+            self.assertIn("System install", r_nl_amb.message)
+            self.assertEqual(popen_calls, [])
+
+            r_dir_amb = executor.execute("Launch VS Code.")
+            self.assertFalse(r_dir_amb.executed)
+            self.assertTrue(r_dir_amb.ambiguous)
+            self.assertIn("User install", r_dir_amb.message)
+            self.assertIn("System install", r_dir_amb.message)
+
+            # 2. Scoped NL & direct requests resolve cleanly to the exact install
+            r_nl_user = executor.execute("Open the user install of Visual Studio Code.")
+            self.assertTrue(r_nl_user.executed, r_nl_user)
+            self.assertEqual(popen_calls[-1], [str(vscode_user)])
+
+            r_dir_sys = executor.execute("Open Visual Studio Code system install.")
+            self.assertTrue(r_dir_sys.executed, r_dir_sys)
+            self.assertEqual(popen_calls[-1], [str(vscode_sys)])
+
+            # 3. Existing Chrome launch continues working
+            r_chrome = executor.execute("Open Chrome.")
+            self.assertTrue(r_chrome.executed)
+            self.assertEqual(popen_calls[-1], [str(chrome_exe)])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -427,6 +427,55 @@ class AppDiscoveryUnitTests(unittest.TestCase):
             if entry.executable_path is not None:
                 self.assertNotIn(entry.executable_path.name.lower(), SHELL_INTERPRETER_NAMES)
 
+    def test_user_and_system_vscode_installs_are_distinguishable_without_merging(self):
+        from app_discovery import describe_install_scope, format_entry_distinction
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vscode_user = _touch(root / "Users" / "rishi" / "AppData" / "Local" / "Programs" / "Microsoft VS Code" / "Code.exe")
+            vscode_sys = _touch(root / "Program Files" / "Microsoft VS Code" / "Code.exe")
+
+            engine = AppDiscoveryEngine(
+                core_provider=lambda: [],
+                system_provider=lambda: [],
+                apps_folder_scanner=lambda: (
+                    [RawAppsFolderItem("Visual Studio Code", "Microsoft.VisualStudioCode", str(vscode_user))],
+                    [],
+                ),
+                start_menu_scanner=lambda: (
+                    [
+                        (SOURCE_START_MENU_USER, RawShortcutInfo(root / "Visual Studio Code.lnk", "Visual Studio Code", str(vscode_user), "")),
+                        (SOURCE_START_MENU_COMMON, RawShortcutInfo(root / "System VS Code.lnk", "Visual Studio Code", str(vscode_sys), "")),
+                    ],
+                    [],
+                ),
+                app_paths_scanner=lambda: ([], []),
+            )
+            catalog = engine.discover(use_cache=False)
+
+            # Same executable (AppsFolder + User Start Menu) merges cleanly; User vs System stays separate
+            amb = catalog.resolve_alias("visual studio code")
+            self.assertEqual(amb.status, "ambiguous")
+            self.assertEqual(len(amb.candidates), 2)
+            self.assertEqual(
+                {describe_install_scope(c) for c in amb.candidates},
+                {"user", "system"},
+            )
+            labels = [format_entry_distinction(c) for c in amb.candidates]
+            self.assertTrue(any("User install" in lbl for lbl in labels))
+            self.assertTrue(any("System install" in lbl for lbl in labels))
+
+            # Explicit scoped aliases resolve unambiguously
+            user_res = catalog.resolve_alias("visual studio code user install")
+            self.assertEqual(user_res.status, "matched")
+            self.assertIsNotNone(user_res.entry)
+            self.assertEqual(user_res.entry.executable_path, vscode_user.resolve())
+
+            sys_res = catalog.resolve_alias("vs code system")
+            self.assertEqual(sys_res.status, "matched")
+            self.assertIsNotNone(sys_res.entry)
+            self.assertEqual(sys_res.entry.executable_path, vscode_sys.resolve())
+
 
 if __name__ == "__main__":
     unittest.main()

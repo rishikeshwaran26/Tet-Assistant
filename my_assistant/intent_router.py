@@ -12,7 +12,9 @@ from typing import Callable
 from app_discovery import (
     AppCatalog,
     _is_blocked_display_name,
+    describe_install_scope,
     discover_applications,
+    format_entry_distinction,
     normalize_alias,
 )
 from intent_schemas import (
@@ -66,16 +68,31 @@ def build_intent_system_prompt(
     """Build a compact system prompt using only sanitized catalog display names."""
     app_names: list[str] = []
     if catalog is not None:
-        seen: set[str] = set()
+        grouped_scopes: dict[str, list[str]] = {}
+        display_by_key: dict[str, str] = {}
         for entry in catalog.entries:
             if _is_blocked_display_name(entry.display_name) is not None:
                 continue
             key = entry.display_name.strip().lower()
-            if key and key not in seen:
-                seen.add(key)
-                app_names.append(entry.display_name.strip())
-                if len(app_names) >= max_apps:
-                    break
+            if not key:
+                continue
+            if key not in display_by_key:
+                display_by_key[key] = entry.display_name.strip()
+            scopes = grouped_scopes.setdefault(key, [])
+            scope = describe_install_scope(entry)
+            if scope and scope not in scopes:
+                scopes.append(scope)
+
+        scope_labels = {"user": "User install", "system": "System install", "store": "Store app"}
+        for key, disp in display_by_key.items():
+            scopes = grouped_scopes.get(key, [])
+            if len(scopes) > 1:
+                tags = ", ".join(scope_labels.get(s, s) for s in scopes)
+                app_names.append(f"{disp} ({tags})")
+            else:
+                app_names.append(disp)
+            if len(app_names) >= max_apps:
+                break
 
     apps_line = ", ".join(app_names) if app_names else "Google Chrome, Notepad, Calculator"
     desktop_line = (
@@ -104,6 +121,7 @@ def build_intent_system_prompt(
         "- UNKNOWN: unsupported, unclear, or dangerous bulk/system requests such as 'Close everything on my computer' (needs_clarification=true, target=null).\n"
         "Rules:\n"
         "- Map 'coding environment' or 'Python IDE' to 'Visual Studio Code' if installed.\n"
+        "- If the user specifies User install or System install for an app, include 'user' or 'system' in target (e.g. 'Visual Studio Code user install'). Otherwise keep target as the base name.\n"
         "- Never invent executable paths or shell commands.\n"
         "- If a request is ambiguous or dangerous, set intent='UNKNOWN', needs_clarification=true, and explain in reply.\n"
     )
@@ -443,7 +461,7 @@ class IntentRouter:
             if lookup.status == "ambiguous":
                 distinct_names = {normalize_alias(c.display_name) for c in lookup.candidates}
                 if len(distinct_names) > 1 or prediction.intent == "OPEN_APPLICATION":
-                    labels = tuple(c.display_name for c in lookup.candidates)
+                    labels = tuple(format_entry_distinction(c) for c in lookup.candidates)
                     return IntentRoutingDecision(
                         original_text=raw_text,
                         intent=prediction.intent,
@@ -454,8 +472,8 @@ class IntentRouter:
                         requires_confirmation=False,
                         needs_clarification=True,
                         message=(
-                            f"Multiple applications match '{raw_target}': {', '.join(labels)}. "
-                            "Please specify which one you want."
+                            f"Multiple applications match '{raw_target}': {'; '.join(labels)}. "
+                            "Please specify which installation you want (for example, 'User install' or 'System install')."
                         ),
                         source="ollama",
                         error="Ambiguous application target",
@@ -466,12 +484,20 @@ class IntentRouter:
 
             resolved_entry = lookup.entry or lookup.candidates[0]
             canonical_name = resolved_entry.display_name
+            base_lookup = catalog.resolve_alias(normalize_alias(canonical_name))
+            resolved_target = canonical_name
+            if base_lookup.status == "ambiguous":
+                scope = describe_install_scope(resolved_entry)
+                if scope:
+                    scoped_candidate = f"{canonical_name} {scope} install"
+                    if catalog.resolve_alias(normalize_alias(scoped_candidate)).status == "matched":
+                        resolved_target = scoped_candidate
 
             if prediction.intent in DESTRUCTIVE_OR_SENSITIVE_INTENTS:
                 return IntentRoutingDecision(
                     original_text=raw_text,
                     intent=prediction.intent,
-                    target=canonical_name,
+                    target=resolved_target,
                     desktop_number=None,
                     confidence=prediction.confidence,
                     action_allowed=False,
@@ -486,7 +512,7 @@ class IntentRouter:
             return IntentRoutingDecision(
                 original_text=raw_text,
                 intent=prediction.intent,
-                target=canonical_name,
+                target=resolved_target,
                 desktop_number=None,
                 confidence=prediction.confidence,
                 action_allowed=True,

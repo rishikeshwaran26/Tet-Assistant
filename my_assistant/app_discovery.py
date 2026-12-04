@@ -431,6 +431,46 @@ def is_protected_windowsapps_path(path_str: str) -> bool:
     return "\\windowsapps\\" in lowered or lowered.endswith("\\windowsapps")
 
 
+def describe_install_scope(entry: CatalogEntry) -> str | None:
+    """Return a safe installation scope tag ('user', 'system', 'store') when distinguishable."""
+    if entry.executable_path is not None:
+        lowered = str(entry.executable_path).replace("/", "\\").lower()
+        if "\\program files" in lowered or "\\programdata\\" in lowered:
+            return "system"
+        if "\\appdata\\" in lowered or "\\users\\" in lowered:
+            return "user"
+    if entry.source == SOURCE_START_MENU_COMMON:
+        return "system"
+    if entry.source == SOURCE_START_MENU_USER:
+        return "user"
+    if entry.launch_method == "aumid" and entry.aumid:
+        return "store"
+    return None
+
+
+def format_entry_distinction(entry: CatalogEntry) -> str:
+    """Format a catalog entry with installation scope and executable/AUMID for disambiguation."""
+    scope_labels = {
+        "user": "User install",
+        "system": "System install",
+        "store": "Store app",
+    }
+    scope = describe_install_scope(entry)
+    scope_tag = scope_labels.get(scope or "")
+    location = (
+        str(entry.executable_path)
+        if entry.executable_path is not None
+        else (entry.aumid or "")
+    )
+    if scope_tag and location:
+        return f"{entry.display_name} ({scope_tag}) [{location}]"
+    if location:
+        return f"{entry.display_name} [{location}]"
+    if scope_tag:
+        return f"{entry.display_name} ({scope_tag})"
+    return entry.display_name
+
+
 def is_valid_aumid(aumid: str) -> bool:
     """Validate AUMID syntax while rejecting URL schemes, quotes, and metacharacters."""
     if not aumid or not aumid.strip():
@@ -1269,6 +1309,30 @@ class AppDiscoveryEngine:
                 bucket = alias_map.setdefault(alias, [])
                 if all(existing.app_id != entry.app_id for existing in bucket):
                     bucket.append(entry)
+
+        # Register scoped disambiguation aliases (e.g., 'vs code user', 'vs code system install')
+        # when multiple genuine installations share an alias with distinct scopes.
+        scoped_additions: dict[str, list[CatalogEntry]] = {}
+        for alias, bucket in alias_map.items():
+            if len(bucket) <= 1:
+                continue
+            scopes_present = {describe_install_scope(e) for e in bucket}
+            if len(scopes_present - {None}) <= 1:
+                continue
+            for entry in bucket:
+                scope = describe_install_scope(entry)
+                if not scope:
+                    continue
+                for suffix in (scope, f"{scope} install"):
+                    scoped_alias = f"{alias} {suffix}".strip()
+                    if scoped_alias in alias_map:
+                        continue
+                    s_bucket = scoped_additions.setdefault(scoped_alias, [])
+                    if all(existing.app_id != entry.app_id for existing in s_bucket):
+                        s_bucket.append(entry)
+
+        for scoped_alias, s_bucket in scoped_additions.items():
+            alias_map[scoped_alias] = s_bucket
 
         frozen_aliases: dict[str, tuple[CatalogEntry, ...]] = {
             alias: tuple(matches) for alias, matches in sorted(alias_map.items())

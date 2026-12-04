@@ -15,6 +15,7 @@ from app_discovery import (
     _is_blocked_display_name,
     activate_aumid,
     discover_applications,
+    format_entry_distinction,
     is_protected_windowsapps_path,
     is_valid_aumid,
     normalize_alias,
@@ -259,11 +260,7 @@ def parse_voice_command(raw_text: str) -> tuple[str | None, str | None, str, str
 
 
 def _format_candidate_label(entry: CatalogEntry) -> str:
-    if entry.executable_path is not None:
-        return f"{entry.display_name} [{entry.executable_path}]"
-    if entry.aumid:
-        return f"{entry.display_name} [{entry.aumid}]"
-    return entry.display_name
+    return format_entry_distinction(entry)
 
 
 def _canonical_command_name(entry: CatalogEntry) -> str:

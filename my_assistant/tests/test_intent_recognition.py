@@ -227,8 +227,8 @@ class IntentRecognitionUnitTests(unittest.TestCase):
         self.assertFalse(dec.action_allowed)
         self.assertTrue(dec.needs_clarification)
         self.assertEqual(dec.error, "Ambiguous application target")
-        self.assertIn("Google Chrome", dec.catalog_candidates)
-        self.assertIn("Microsoft Edge", dec.catalog_candidates)
+        self.assertTrue(any("Google Chrome" in c for c in dec.catalog_candidates))
+        self.assertTrue(any("Microsoft Edge" in c for c in dec.catalog_candidates))
 
     def test_low_confidence_and_general_conversation_never_execute(self):
         opener_low, _ = _mock_chat_opener(
