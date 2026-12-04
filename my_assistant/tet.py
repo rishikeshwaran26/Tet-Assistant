@@ -8,7 +8,7 @@ from PySide6.QtCore import QObject, Signal
 from PySide6.QtWidgets import QApplication
 
 from audio_capture import AudioCapture
-from command_executor import CommandExecutor
+from command_executor import CommandExecutor, PendingIntentAction, normalize_command_text
 from hotkey_monitor import LeftCtrlMonitor
 from ui.tet_ui import TetUI
 from wake_detector import SpeechSegment, SpeechSegmenter, normalize_and_match_wake_phrase
@@ -24,6 +24,13 @@ from whisper_loader import (
 
 
 LISTENING_TIMEOUT_SECONDS = 15.0
+
+_CONFIRM_YES_PHRASES: frozenset[str] = frozenset(
+    {"yes", "yeah", "yep", "confirm", "do it", "proceed", "ok", "okay", "sure", "close it"}
+)
+_CONFIRM_NO_PHRASES: frozenset[str] = frozenset(
+    {"no", "nope", "cancel", "stop", "never mind", "nevermind", "dont", "don t"}
+)
 
 
 # ============================================================
@@ -59,7 +66,8 @@ class TetAssistant:
         self.listening_timeout_seconds = listening_timeout_seconds
         self._listening_started_at: float | None = None
         self._last_processed_segment_id = 0
-        self.command_executor = command_executor or CommandExecutor()
+        self._pending_confirmation: PendingIntentAction | None = None
+        self.command_executor = command_executor or CommandExecutor(enable_ai_intent=True)
 
         self.signals = TetSignals()
         self.signals.state_changed.connect(self.ui.set_state)
@@ -91,6 +99,7 @@ class TetAssistant:
                     self._listening_started_at = time.monotonic()
             elif new_state == "IDLE":
                 self._listening_started_at = None
+                self._pending_confirmation = None
         self.signals.state_changed.emit(new_state)
 
     def _handle_model_error(self, message: str):
@@ -192,6 +201,14 @@ class TetAssistant:
             normalize=True,
         )
 
+    def _emit_command_result(self, result):
+        if result.ambiguous:
+            print(f"[COMMAND AMBIGUOUS] {result.message}", flush=True)
+        elif result.error:
+            print(f"[COMMAND ERROR] {result.message}", file=sys.stderr, flush=True)
+        else:
+            print(f"[COMMAND] {result.message}", flush=True)
+
     def process_segment(self, segment: SpeechSegment):
         """Process one queued audio segment according to the current assistant state."""
         if segment.segment_id <= self._last_processed_segment_id:
@@ -211,13 +228,35 @@ class TetAssistant:
                 return
             if text:
                 print(f"Command heard: {text}", flush=True)
+                pending = self._pending_confirmation
+                if pending is not None:
+                    norm = normalize_command_text(text)
+                    self._pending_confirmation = None
+                    if norm in _CONFIRM_YES_PHRASES:
+                        result = self.command_executor.confirm_pending_action(pending)
+                        if self._stop_event.is_set():
+                            return
+                        self._emit_command_result(result)
+                        self._set_state("IDLE")
+                        return
+                    if norm in _CONFIRM_NO_PHRASES:
+                        print(f"[COMMAND] Cancelled closing {pending.target}.", flush=True)
+                        self._set_state("IDLE")
+                        return
+
                 result = self.command_executor.execute(text)
-                if result.ambiguous:
-                    print(f"[COMMAND AMBIGUOUS] {result.message}", flush=True)
-                elif result.error:
-                    print(f"[COMMAND ERROR] {result.message}", file=sys.stderr, flush=True)
-                else:
-                    print(f"[COMMAND] {result.message}", flush=True)
+                if self._stop_event.is_set():
+                    return
+                if result.requires_confirmation and result.pending_action is not None:
+                    self._pending_confirmation = result.pending_action
+                    print(
+                        f"[CONFIRMATION REQUIRED] {result.message} Say 'Yes' to confirm or 'No' to cancel.",
+                        flush=True,
+                    )
+                    self._set_state("LISTENING", reset_listening_timer=True)
+                    return
+
+                self._emit_command_result(result)
                 self._set_state("IDLE")
             else:
                 print("No intelligible speech heard; still listening.", flush=True)

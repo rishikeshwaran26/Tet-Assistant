@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 import json
+import threading
 import time
 from typing import Any, Callable, Literal
 import urllib.error
@@ -69,6 +70,7 @@ class OllamaIntentClient:
         num_ctx: int = DEFAULT_NUM_CTX,
         num_predict: int = DEFAULT_NUM_PREDICT,
         keep_alive: str = DEFAULT_KEEP_ALIVE,
+        cooldown_s: float = 15.0,
         opener_fn: Callable[[urllib.request.Request, float], Any] | None = None,
     ):
         self.base_url = _validate_local_ollama_url(base_url)
@@ -77,6 +79,9 @@ class OllamaIntentClient:
         self.num_ctx = int(num_ctx)
         self.num_predict = int(num_predict)
         self.keep_alive = keep_alive
+        self.cooldown_s = max(0.0, float(cooldown_s))
+        self._request_lock = threading.Lock()
+        self._cooldown_until = 0.0
         self._opener = opener_fn or (
             lambda req, timeout: urllib.request.urlopen(req, timeout=timeout)
         )
@@ -116,6 +121,39 @@ class OllamaIntentClient:
                 error_kind="invalid_schema",
             )
 
+        if self.cooldown_s > 0.0 and time.monotonic() < self._cooldown_until:
+            return OllamaClientResult(
+                ok=False,
+                error="Ollama in cooldown after recent connection/timeout failure",
+                error_kind="unavailable",
+            )
+
+        if not self._request_lock.acquire(blocking=False):
+            return OllamaClientResult(
+                ok=False,
+                error="Another Ollama intent request is already in progress",
+                error_kind="unavailable",
+            )
+
+        try:
+            return self._classify_intent_locked(
+                cleaned_utterance,
+                system_prompt=system_prompt,
+                model=model,
+                timeout_s=timeout_s,
+            )
+        finally:
+            self._request_lock.release()
+
+    def _classify_intent_locked(
+        self,
+        cleaned_utterance: str,
+        *,
+        system_prompt: str,
+        model: str | None = None,
+        timeout_s: float | None = None,
+    ) -> OllamaClientResult:
+
         payload: dict[str, Any] = {
             "model": model or self.model,
             "messages": [
@@ -146,6 +184,8 @@ class OllamaIntentClient:
             with self._opener(req, effective_timeout) as resp:
                 raw_body = resp.read().decode("utf-8")
         except TimeoutError as exc:
+            if self.cooldown_s > 0.0:
+                self._cooldown_until = time.monotonic() + self.cooldown_s
             return OllamaClientResult(
                 ok=False,
                 error=f"Ollama request timed out after {effective_timeout:.1f}s: {exc}",
@@ -161,6 +201,8 @@ class OllamaIntentClient:
             )
         except urllib.error.URLError as exc:
             reason = getattr(exc, "reason", exc)
+            if self.cooldown_s > 0.0:
+                self._cooldown_until = time.monotonic() + self.cooldown_s
             if isinstance(reason, TimeoutError):
                 return OllamaClientResult(
                     ok=False,
@@ -175,6 +217,8 @@ class OllamaIntentClient:
                 latency_ms=(time.perf_counter() - t0) * 1000.0,
             )
         except OSError as exc:
+            if self.cooldown_s > 0.0:
+                self._cooldown_until = time.monotonic() + self.cooldown_s
             return OllamaClientResult(
                 ok=False,
                 error=f"Ollama connection error: {exc}",

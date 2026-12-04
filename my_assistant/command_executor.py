@@ -30,7 +30,10 @@ from virtual_desktop_controller import (
     VirtualDesktopCommand,
     VirtualDesktopController,
     parse_virtual_desktop_command,
+    read_virtual_desktop_state,
 )
+from intent_router import IntentRouter
+from intent_schemas import IntentRoutingDecision
 
 
 SHELL_METACHAR_PATTERN = re.compile(r"[&|;$`<>{}()\\/=\[\]*~]")
@@ -92,6 +95,15 @@ class AppTarget:
 
 
 @dataclass(frozen=True)
+class PendingIntentAction:
+    """Deferred sensitive action awaiting explicit user confirmation."""
+
+    intent: str
+    target: str
+    original_text: str
+
+
+@dataclass(frozen=True)
 class CommandResult:
     """Outcome of normalizing, matching, and optionally executing a command."""
 
@@ -105,6 +117,9 @@ class CommandResult:
     candidates: tuple[str, ...] = ()
     launch_method: str | None = None
     action: str = "launch"
+    requires_confirmation: bool = False
+    pending_action: PendingIntentAction | None = None
+    intent_source: str | None = None
 
 
 def build_default_targets() -> tuple[AppTarget, ...]:
@@ -360,6 +375,8 @@ class CommandExecutor:
         file_exists_fn: Callable[[Path], bool] | None = None,
         window_controller: WindowController | None = None,
         virtual_desktop_controller: VirtualDesktopController | None = None,
+        intent_router: IntentRouter | None = None,
+        enable_ai_intent: bool = False,
     ):
         self._popen = popen_fn or subprocess.Popen
         self._which = which_fn or shutil.which
@@ -369,6 +386,8 @@ class CommandExecutor:
         self._virtual_desktop_controller = (
             virtual_desktop_controller or VirtualDesktopController()
         )
+        self._intent_router = intent_router
+        self._enable_ai_intent = bool(enable_ai_intent or intent_router is not None)
         self._catalog_lock = threading.Lock()
         self._catalog: AppCatalog | None = None
         self._compact_index: dict[str, tuple[CatalogEntry, ...]] = {}
@@ -496,6 +515,8 @@ class CommandExecutor:
 
         action, verb, query, normalized = parse_voice_command(raw_text)
         if action is None or verb is None or not query:
+            if normalized and self._enable_ai_intent:
+                return self._execute_ai_intent(raw_text, normalized)
             return CommandResult(
                 matched=False,
                 executed=False,
@@ -516,6 +537,8 @@ class CommandExecutor:
 
         lookup = self._lookup_catalog(verb, query)
         if lookup.status == "not_found":
+            if normalized and self._enable_ai_intent:
+                return self._execute_ai_intent(raw_text, normalized)
             return CommandResult(
                 matched=False,
                 executed=False,
@@ -528,6 +551,10 @@ class CommandExecutor:
         if action in ("close", "minimize", "maximize", "restore", "switch"):
             return self._execute_window_action(lookup, action=action, normalized=normalized)
 
+        return self._execute_launch(lookup, normalized)
+
+    def _execute_launch(self, lookup: CatalogLookupResult, normalized: str) -> CommandResult:
+        """Validate and safely launch an application catalog entry."""
         if lookup.status == "ambiguous":
             cand_labels = tuple(_format_candidate_label(c) for c in lookup.candidates)
             joined = "; ".join(cand_labels)
@@ -767,6 +794,211 @@ class CommandExecutor:
             message=res.message,
             error=res.error,
             action="virtual_desktop",
+        )
+
+    def _get_intent_router(self) -> IntentRouter:
+        if self._intent_router is None:
+            self._intent_router = IntentRouter(
+                catalog_provider=self.get_catalog,
+                desktop_count_provider=lambda: read_virtual_desktop_state().count,
+            )
+        return self._intent_router
+
+    def confirm_pending_action(self, pending: PendingIntentAction) -> CommandResult:
+        """Execute a previously gated sensitive action after explicit user confirmation."""
+        if pending.intent != "CLOSE_APPLICATION" or not pending.target:
+            return CommandResult(
+                matched=False,
+                executed=False,
+                command_name=None,
+                normalized_text=normalize_command_text(pending.original_text),
+                message="No valid pending action to confirm.",
+                error="Invalid pending action",
+            )
+
+        lookup = self._lookup_catalog("close", normalize_alias(pending.target))
+        if lookup.status == "not_found":
+            return CommandResult(
+                matched=True,
+                executed=False,
+                command_name=None,
+                normalized_text=normalize_command_text(pending.original_text),
+                message=f"Application '{pending.target}' was not found.",
+                error="Application not found",
+                action="close",
+            )
+
+        result = self._execute_window_action(
+            lookup,
+            action="close",
+            normalized=normalize_command_text(pending.original_text),
+        )
+        return CommandResult(
+            matched=result.matched,
+            executed=result.executed,
+            command_name=result.command_name,
+            normalized_text=result.normalized_text,
+            message=result.message,
+            error=result.error,
+            ambiguous=result.ambiguous,
+            candidates=result.candidates,
+            launch_method=result.launch_method,
+            action=result.action,
+            intent_source="ollama",
+        )
+
+    def _execute_ai_intent(self, raw_text: str, normalized: str) -> CommandResult:
+        """Route unmatched natural-language text through IntentRouter and existing controllers."""
+        decision: IntentRoutingDecision = self._get_intent_router().route(raw_text)
+
+        if decision.intent == "GENERAL_CONVERSATION":
+            return CommandResult(
+                matched=True,
+                executed=False,
+                command_name="general_conversation",
+                normalized_text=normalized,
+                message=decision.message,
+                error=None,
+                action="conversation",
+                intent_source=decision.source,
+            )
+
+        if decision.requires_confirmation and decision.target:
+            return CommandResult(
+                matched=True,
+                executed=False,
+                command_name=None,
+                normalized_text=normalized,
+                message=decision.message,
+                error=None,
+                action="close",
+                requires_confirmation=True,
+                pending_action=PendingIntentAction(
+                    intent=decision.intent,
+                    target=decision.target,
+                    original_text=raw_text,
+                ),
+                intent_source=decision.source,
+            )
+
+        if not decision.action_allowed:
+            if decision.source == "fallback":
+                return CommandResult(
+                    matched=False,
+                    executed=False,
+                    command_name=None,
+                    normalized_text=normalized,
+                    message=f"Unknown or unsupported command: {raw_text.strip()!r}",
+                    intent_source=decision.source,
+                )
+            return CommandResult(
+                matched=True,
+                executed=False,
+                command_name=None,
+                normalized_text=normalized,
+                message=decision.message,
+                error=decision.error,
+                ambiguous=bool(decision.catalog_candidates),
+                candidates=decision.catalog_candidates,
+                intent_source=decision.source,
+            )
+
+        # Virtual desktop intents -> existing VirtualDesktopController path
+        vd_map = {
+            "SHOW_TASK_VIEW": VirtualDesktopCommand(action="task_view", normalized_text=normalized),
+            "NEXT_VIRTUAL_DESKTOP": VirtualDesktopCommand(action="next", normalized_text=normalized),
+            "PREVIOUS_VIRTUAL_DESKTOP": VirtualDesktopCommand(action="previous", normalized_text=normalized),
+            "SWITCH_VIRTUAL_DESKTOP": VirtualDesktopCommand(
+                action="switch_to",
+                target_number=decision.desktop_number,
+                normalized_text=normalized,
+            ),
+        }
+        if decision.intent in vd_map:
+            res = self._execute_virtual_desktop(vd_map[decision.intent])
+            return CommandResult(
+                matched=res.matched,
+                executed=res.executed,
+                command_name=res.command_name,
+                normalized_text=res.normalized_text,
+                message=res.message,
+                error=res.error,
+                launch_method=res.launch_method,
+                action=res.action,
+                intent_source=decision.source,
+            )
+
+        # App-target intents -> existing AppCatalog + launch / WindowController path
+        target_query = normalize_alias(decision.target or "")
+        if decision.intent == "OPEN_APPLICATION":
+            lookup = self._lookup_catalog("open", target_query)
+            if lookup.status == "not_found":
+                return CommandResult(
+                    matched=True,
+                    executed=False,
+                    command_name=None,
+                    normalized_text=normalized,
+                    message=f"Application '{decision.target}' was not found.",
+                    error="Application not found",
+                    intent_source=decision.source,
+                )
+            res = self._execute_launch(lookup, normalized)
+            return CommandResult(
+                matched=res.matched,
+                executed=res.executed,
+                command_name=res.command_name,
+                normalized_text=res.normalized_text,
+                message=res.message,
+                error=res.error,
+                ambiguous=res.ambiguous,
+                candidates=res.candidates,
+                launch_method=res.launch_method,
+                action=res.action,
+                intent_source=decision.source,
+            )
+
+        win_action_map: dict[str, WindowAction] = {
+            "MINIMIZE_WINDOW": "minimize",
+            "MAXIMIZE_WINDOW": "maximize",
+            "RESTORE_WINDOW": "restore",
+            "SWITCH_APPLICATION": "switch",
+        }
+        win_action = win_action_map.get(decision.intent)
+        if win_action is not None:
+            lookup = self._lookup_catalog(win_action, target_query)
+            if lookup.status == "not_found":
+                return CommandResult(
+                    matched=True,
+                    executed=False,
+                    command_name=None,
+                    normalized_text=normalized,
+                    message=f"Application '{decision.target}' was not found.",
+                    error="Application not found",
+                    action=win_action,
+                    intent_source=decision.source,
+                )
+            res = self._execute_window_action(lookup, action=win_action, normalized=normalized)
+            return CommandResult(
+                matched=res.matched,
+                executed=res.executed,
+                command_name=res.command_name,
+                normalized_text=res.normalized_text,
+                message=res.message,
+                error=res.error,
+                ambiguous=res.ambiguous,
+                candidates=res.candidates,
+                launch_method=res.launch_method,
+                action=res.action,
+                intent_source=decision.source,
+            )
+
+        return CommandResult(
+            matched=False,
+            executed=False,
+            command_name=None,
+            normalized_text=normalized,
+            message=f"Unknown or unsupported command: {raw_text.strip()!r}",
+            intent_source=decision.source,
         )
 
     def _execute_close(self, lookup: CatalogLookupResult, normalized: str) -> CommandResult:

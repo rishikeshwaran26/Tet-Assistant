@@ -434,7 +434,22 @@ class CommandExecutorTests(unittest.TestCase):
 
     def test_universal_catalog_verbs_aliases_and_dual_launch_backends(self):
         with tempfile.TemporaryDirectory() as tmp:
-            catalog, paths = _build_mock_catalog(Path(tmp))
+            raw_catalog, paths = _build_mock_catalog(Path(tmp))
+            single_entries = tuple(
+                e for e in raw_catalog.entries if e.executable_path != paths["vscode_sys"]
+            )
+            vscode_user_entry = next(
+                e for e in single_entries if e.executable_path == paths["vscode_user"]
+            )
+            alias_idx = dict(raw_catalog.alias_index)
+            for k in ("visual studio code", "vs code", "vscode"):
+                alias_idx[k] = (vscode_user_entry,)
+            catalog = type(raw_catalog)(
+                entries=single_entries,
+                alias_index=alias_idx,
+                rejected_entries=raw_catalog.rejected_entries,
+                stats=raw_catalog.stats,
+            )
             popen_calls = []
             aumid_calls = []
 
@@ -881,6 +896,656 @@ class TetAssistantCommandIntegrationTests(unittest.TestCase):
             self.assertEqual(sw_events, [("show", 91, SW_SHOWMINNOACTIVE), ("focus", 91, 0)])
             self.assertEqual(posted_closes, [91])
             self.assertEqual(assistant.state, "IDLE")
+
+
+class Phase3Step3PipelineIntegrationTests(unittest.TestCase):
+    """Phase 3 Step 3 integration tests: CommandExecutor + TetAssistant + IntentRouter."""
+
+    def test_direct_commands_bypass_ollama_and_nl_commands_route_safely(self):
+        import json
+        from intent_router import IntentRouter
+        from ollama_intent_client import OllamaIntentClient
+        from virtual_desktop_controller import VirtualDesktopController, VirtualDesktopState
+        from window_controller import SW_MAXIMIZE, SW_SHOWMINNOACTIVE, WindowInfo
+        import uuid
+
+        ollama_calls: list[str] = []
+        responses = iter(
+            [
+                {
+                    "intent": "OPEN_APPLICATION",
+                    "target": "Visual Studio Code",
+                    "desktop_number": None,
+                    "confidence": 0.95,
+                    "needs_clarification": False,
+                    "reply": "Opening Visual Studio Code.",
+                },
+                {
+                    "intent": "SWITCH_APPLICATION",
+                    "target": "Notepad",
+                    "desktop_number": None,
+                    "confidence": 0.92,
+                    "needs_clarification": False,
+                    "reply": "Bringing Notepad to the front.",
+                },
+                {
+                    "intent": "MINIMIZE_WINDOW",
+                    "target": "Google Chrome",
+                    "desktop_number": None,
+                    "confidence": 0.91,
+                    "needs_clarification": False,
+                    "reply": "Minimizing Chrome.",
+                },
+                {
+                    "intent": "MAXIMIZE_WINDOW",
+                    "target": "Google Chrome",
+                    "desktop_number": None,
+                    "confidence": 0.93,
+                    "needs_clarification": False,
+                    "reply": "Maximizing Chrome.",
+                },
+                {
+                    "intent": "SHOW_TASK_VIEW",
+                    "target": None,
+                    "desktop_number": None,
+                    "confidence": 0.95,
+                    "needs_clarification": False,
+                    "reply": "Showing desktops.",
+                },
+                {
+                    "intent": "SWITCH_VIRTUAL_DESKTOP",
+                    "target": None,
+                    "desktop_number": 2,
+                    "confidence": 0.95,
+                    "needs_clarification": False,
+                    "reply": "Switching to desktop 2.",
+                },
+                {
+                    "intent": "GENERAL_CONVERSATION",
+                    "target": None,
+                    "desktop_number": None,
+                    "confidence": 0.95,
+                    "needs_clarification": False,
+                    "reply": "I'm here to chat!",
+                },
+            ]
+        )
+
+        class _FakeResp:
+            def __init__(self, content: dict):
+                self._raw = json.dumps({"message": {"content": json.dumps(content)}}).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        def fake_opener(req, _timeout):
+            payload = json.loads(req.data.decode("utf-8"))
+            ollama_calls.append(payload["messages"][-1]["content"])
+            return _FakeResp(next(responses))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            raw_catalog, paths = _build_mock_catalog(Path(tmp))
+            single_entries = tuple(
+                e for e in raw_catalog.entries if e.executable_path != paths["vscode_sys"]
+            )
+            vscode_user_entry = next(
+                e for e in single_entries if e.executable_path == paths["vscode_user"]
+            )
+            alias_idx = dict(raw_catalog.alias_index)
+            for k in ("visual studio code", "vs code", "vscode"):
+                alias_idx[k] = (vscode_user_entry,)
+            catalog = type(raw_catalog)(
+                entries=single_entries,
+                alias_index=alias_idx,
+                rejected_entries=raw_catalog.rejected_entries,
+                stats=raw_catalog.stats,
+            )
+            popen_calls = []
+            win_events = []
+            vd_hotkeys = []
+            d1 = uuid.UUID("00000000-0000-0000-0000-000000000001")
+            d2 = uuid.UUID("00000000-0000-0000-0000-000000000002")
+            vd_state = {"idx": 1}
+
+            def fake_vd_state():
+                return VirtualDesktopState(
+                    desktop_ids=(d1, d2),
+                    current_desktop_id=d1 if vd_state["idx"] == 1 else d2,
+                    current_index=vd_state["idx"],
+                )
+
+            def fake_vd_hotkey(hk: str) -> bool:
+                vd_hotkeys.append(hk)
+                if hk == "next":
+                    vd_state["idx"] = 2
+                elif hk == "previous":
+                    vd_state["idx"] = 1
+                return True
+
+            win_ctrl = WindowController(
+                window_enumerator=lambda: [
+                    WindowInfo(101, 1101, "Chrome", "Chrome_WidgetWin_1", str(paths["chrome"]), "chrome.exe"),
+                    WindowInfo(102, 1102, "Notepad", "Notepad", str(paths["notepad"]), "notepad.exe"),
+                    WindowInfo(103, 1103, "Calculator", "ApplicationFrameWindow", "", "applicationframehost.exe", child_aumids=("microsoft.windowscalculator_8wekyb3d8bbwe!app",)),
+                ],
+                post_close_fn=lambda hwnd: (win_events.append(("close", hwnd)) or True),
+                show_window_fn=lambda hwnd, cmd: (win_events.append(("show", hwnd, cmd)) or True),
+                focus_window_fn=lambda hwnd: (win_events.append(("focus", hwnd)) or True, None),
+                foreground_window_fn=lambda: 999,
+                current_pid_fn=lambda: 9999,
+            )
+            vd_ctrl = VirtualDesktopController(
+                state_reader=fake_vd_state,
+                hotkey_sender=fake_vd_hotkey,
+                sleep_fn=lambda _s: None,
+                verify_timeout_s=0.0,
+            )
+            client = OllamaIntentClient(opener_fn=fake_opener, cooldown_s=0.0)
+            router = IntentRouter(
+                client=client,
+                catalog=catalog,
+                desktop_count_provider=lambda: 2,
+            )
+            executor = CommandExecutor(
+                catalog=catalog,
+                popen_fn=lambda args, **kw: popen_calls.append((args, kw)),
+                aumid_activator_fn=lambda *_args: 0,
+                file_exists_fn=lambda _p: True,
+                window_controller=win_ctrl,
+                virtual_desktop_controller=vd_ctrl,
+                intent_router=router,
+            )
+
+            # 1. Direct commands MUST bypass Ollama completely
+            for direct in (
+                "Open Chrome.",
+                "Close Notepad.",
+                "Minimize Calculator.",
+                "Show desktops.",
+                "Switch to desktop 2.",
+            ):
+                r = executor.execute(direct)
+                self.assertTrue(r.executed, f"{direct} -> {r}")
+            self.assertEqual(ollama_calls, [])
+
+            # Reset desktop to 1 for NL virtual desktop switch
+            vd_state["idx"] = 1
+            vd_hotkeys.clear()
+            popen_calls.clear()
+            win_events.clear()
+
+            # 2. Natural-language commands invoke Ollama and route through existing controllers
+            r_code = executor.execute("I want to practise Python. Open my coding environment.")
+            self.assertTrue(r_code.executed)
+            self.assertEqual(r_code.intent_source, "ollama")
+            self.assertIn("code.exe", popen_calls[0][0][0].lower())
+
+            r_sw = executor.execute("Bring Notepad to the front.")
+            self.assertTrue(r_sw.executed)
+            self.assertIn(("focus", 102), win_events)
+
+            r_min = executor.execute("Make Chrome disappear for a while.")
+            self.assertTrue(r_min.executed)
+            self.assertIn(("show", 101, SW_SHOWMINNOACTIVE), win_events)
+
+            r_max = executor.execute("I need Chrome full screen.")
+            self.assertTrue(r_max.executed)
+            self.assertIn(("show", 101, SW_MAXIMIZE), win_events)
+
+            r_tv = executor.execute("Show me my desktops.")
+            self.assertTrue(r_tv.executed)
+            self.assertIn("task_view", vd_hotkeys)
+
+            r_vd2 = executor.execute("Move to my second desktop.")
+            self.assertTrue(r_vd2.executed)
+            self.assertIn("next", vd_hotkeys)
+
+            # 3. GENERAL_CONVERSATION returns reply and executes NOTHING
+            prev_popen = len(popen_calls)
+            prev_win = len(win_events)
+            prev_vd = len(vd_hotkeys)
+            r_chat = executor.execute("I'm bored. Talk to me.")
+            self.assertTrue(r_chat.matched)
+            self.assertFalse(r_chat.executed)
+            self.assertEqual(r_chat.command_name, "general_conversation")
+            self.assertEqual(r_chat.message, "I'm here to chat!")
+            self.assertEqual(len(popen_calls), prev_popen)
+            self.assertEqual(len(win_events), prev_win)
+            self.assertEqual(len(vd_hotkeys), prev_vd)
+            self.assertEqual(len(ollama_calls), 7)
+
+    def test_ai_close_confirmation_and_cancellation_in_assistant(self):
+        import json
+        from intent_router import IntentRouter
+        from ollama_intent_client import OllamaIntentClient
+        from window_controller import WindowInfo
+
+        class _FakeResp:
+            def __init__(self, content: dict):
+                self._raw = json.dumps({"message": {"content": json.dumps(content)}}).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        def fake_opener(_req, _timeout):
+            return _FakeResp(
+                {
+                    "intent": "CLOSE_APPLICATION",
+                    "target": "Firefox",
+                    "desktop_number": None,
+                    "confidence": 0.95,
+                    "needs_clarification": False,
+                    "reply": "Closing Firefox.",
+                }
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            catalog, paths = _build_mock_catalog(Path(tmp))
+            closed_hwnds = []
+            win_ctrl = WindowController(
+                window_enumerator=lambda: [
+                    WindowInfo(
+                        201,
+                        2201,
+                        "Mozilla Firefox",
+                        "ApplicationFrameWindow",
+                        "",
+                        "applicationframehost.exe",
+                        child_aumids=("mozilla.firefox_n80bbvh6b1yt2!app",),
+                    ),
+                ],
+                post_close_fn=lambda hwnd: (closed_hwnds.append(hwnd) or True),
+                current_pid_fn=lambda: 9999,
+            )
+            router = IntentRouter(
+                client=OllamaIntentClient(opener_fn=fake_opener, cooldown_s=0.0),
+                catalog=catalog,
+            )
+            executor = CommandExecutor(
+                catalog=catalog,
+                popen_fn=lambda *_args, **_kw: None,
+                file_exists_fn=lambda _p: True,
+                window_controller=win_ctrl,
+                intent_router=router,
+            )
+            assistant = TetAssistant(
+                ui=_FakeUI(),
+                hotkey_monitor=_FakeHotkeyMonitor(),
+                command_executor=executor,
+            )
+
+            # A. Cancel flow: "I don't need Firefox anymore. Close it." -> "No."
+            assistant._set_state("LISTENING")
+            transcripts = iter(["I don't need Firefox anymore. Close it.", "No."])
+            assistant.transcribe_audio = lambda _a, initial_prompt=None: next(transcripts)
+
+            assistant.process_segment(SpeechSegment(1, np.zeros(1600, dtype=np.float32), 4, 0.1, 0.1))
+            self.assertEqual(assistant.state, "LISTENING")
+            self.assertIsNotNone(assistant._pending_confirmation)
+            self.assertEqual(closed_hwnds, [])
+
+            assistant.process_segment(SpeechSegment(2, np.zeros(1600, dtype=np.float32), 4, 0.1, 0.1))
+            self.assertEqual(assistant.state, "IDLE")
+            self.assertIsNone(assistant._pending_confirmation)
+            self.assertEqual(closed_hwnds, [])
+
+            # B. Confirm flow: "I don't need Firefox anymore. Close it." -> "Yes."
+            assistant._set_state("LISTENING")
+            transcripts2 = iter(["I don't need Firefox anymore. Close it.", "Yes."])
+            assistant.transcribe_audio = lambda _a, initial_prompt=None: next(transcripts2)
+
+            assistant.process_segment(SpeechSegment(3, np.zeros(1600, dtype=np.float32), 4, 0.1, 0.1))
+            self.assertEqual(assistant.state, "LISTENING")
+            self.assertIsNotNone(assistant._pending_confirmation)
+
+            assistant.process_segment(SpeechSegment(4, np.zeros(1600, dtype=np.float32), 4, 0.1, 0.1))
+            self.assertEqual(assistant.state, "IDLE")
+            self.assertIsNone(assistant._pending_confirmation)
+            self.assertEqual(closed_hwnds, [201])
+            assistant.stop()
+
+    def test_error_paths_ambiguity_low_confidence_timeout_concurrency_and_shutdown(self):
+        import json
+        import time
+        import urllib.error
+        from intent_router import IntentRouter
+        from ollama_intent_client import OllamaIntentClient
+
+        class _FakeResp:
+            def __init__(self, body: str):
+                self._raw = json.dumps({"message": {"content": body}}).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            catalog, _ = _build_mock_catalog(Path(tmp))
+            popen_calls = []
+
+            # 1. Ambiguous target ("vs code" has 2 installs in _build_mock_catalog)
+            r_amb = IntentRouter(
+                client=OllamaIntentClient(
+                    opener_fn=lambda _r, _t: _FakeResp(
+                        json.dumps(
+                            {
+                                "intent": "OPEN_APPLICATION",
+                                "target": "vs code",
+                                "desktop_number": None,
+                                "confidence": 0.95,
+                                "needs_clarification": False,
+                                "reply": "Opening VS Code.",
+                            }
+                        )
+                    ),
+                    cooldown_s=0.0,
+                ),
+                catalog=catalog,
+            )
+            ex_amb = CommandExecutor(
+                catalog=catalog,
+                popen_fn=lambda args, **kw: popen_calls.append(args),
+                file_exists_fn=lambda _p: True,
+                intent_router=r_amb,
+            )
+            res_amb = ex_amb.execute("Open my editor please")
+            self.assertFalse(res_amb.executed)
+            self.assertTrue(res_amb.ambiguous)
+            self.assertEqual(popen_calls, [])
+
+            # 2. Low-confidence rejection
+            r_low = IntentRouter(
+                client=OllamaIntentClient(
+                    opener_fn=lambda _r, _t: _FakeResp(
+                        json.dumps(
+                            {
+                                "intent": "OPEN_APPLICATION",
+                                "target": "Notepad",
+                                "desktop_number": None,
+                                "confidence": 0.40,
+                                "needs_clarification": False,
+                                "reply": "Maybe Notepad?",
+                            }
+                        )
+                    ),
+                    cooldown_s=0.0,
+                ),
+                catalog=catalog,
+            )
+            res_low = CommandExecutor(
+                catalog=catalog,
+                popen_fn=lambda args, **kw: popen_calls.append(args),
+                file_exists_fn=lambda _p: True,
+                intent_router=r_low,
+            ).execute("Some vague mumble")
+            self.assertFalse(res_low.executed)
+            self.assertEqual(res_low.error, "Low confidence prediction")
+            self.assertEqual(popen_calls, [])
+
+            # 3. Invalid model JSON
+            r_bad = IntentRouter(
+                client=OllamaIntentClient(opener_fn=lambda _r, _t: _FakeResp("{not json"), cooldown_s=0.0),
+                catalog=catalog,
+            )
+            res_bad = CommandExecutor(
+                catalog=catalog,
+                popen_fn=lambda args, **kw: popen_calls.append(args),
+                intent_router=r_bad,
+            ).execute("Do something natural")
+            self.assertFalse(res_bad.executed)
+            self.assertFalse(res_bad.matched)
+
+            # 4. Ollama unavailable -> direct commands still work!
+            def _down(_r, _t):
+                raise urllib.error.URLError(ConnectionRefusedError("down"))
+
+            ex_down = CommandExecutor(
+                catalog=catalog,
+                popen_fn=lambda args, **kw: popen_calls.append(args),
+                file_exists_fn=lambda _p: True,
+                intent_router=IntentRouter(
+                    client=OllamaIntentClient(opener_fn=_down, cooldown_s=0.0),
+                    catalog=catalog,
+                ),
+            )
+            self.assertFalse(ex_down.execute("Open my browser please").executed)
+            self.assertTrue(ex_down.execute("Open Notepad.").executed)
+            self.assertEqual(len(popen_calls), 1)
+            popen_calls.clear()
+
+            # 5. Ollama timeout
+            def _timeout(_r, _t):
+                raise TimeoutError("timed out")
+
+            ex_to = CommandExecutor(
+                catalog=catalog,
+                popen_fn=lambda args, **kw: popen_calls.append(args),
+                intent_router=IntentRouter(
+                    client=OllamaIntentClient(opener_fn=_timeout, timeout_s=0.5, cooldown_s=0.0),
+                    catalog=catalog,
+                ),
+            )
+            self.assertFalse(ex_to.execute("Open my browser please").executed)
+
+            # 6. Concurrent Ollama request prevention
+            entered = threading.Event()
+            release = threading.Event()
+
+            def _slow_opener(_r, _t):
+                entered.set()
+                release.wait(timeout=2.0)
+                return _FakeResp(
+                    json.dumps(
+                        {
+                            "intent": "GENERAL_CONVERSATION",
+                            "target": None,
+                            "desktop_number": None,
+                            "confidence": 0.9,
+                            "needs_clarification": False,
+                            "reply": "hi",
+                        }
+                    )
+                )
+
+            conc_client = OllamaIntentClient(opener_fn=_slow_opener, cooldown_s=0.0)
+            results: list[object] = []
+            t1 = threading.Thread(
+                target=lambda: results.append(conc_client.classify_intent("first", system_prompt="sys"))
+            )
+            t1.start()
+            self.assertTrue(entered.wait(timeout=2.0))
+            second_res = conc_client.classify_intent("second", system_prompt="sys")
+            release.set()
+            t1.join(timeout=2.0)
+            self.assertFalse(second_res.ok)
+            self.assertIn("already in progress", second_res.error or "")
+
+            # 7. Safe shutdown during pending AI request
+            entered2 = threading.Event()
+            release2 = threading.Event()
+
+            def _slow_shutdown_opener(_r, _t):
+                entered2.set()
+                release2.wait(timeout=2.0)
+                return _FakeResp(
+                    json.dumps(
+                        {
+                            "intent": "OPEN_APPLICATION",
+                            "target": "Notepad",
+                            "desktop_number": None,
+                            "confidence": 0.95,
+                            "needs_clarification": False,
+                            "reply": "Opening Notepad.",
+                        }
+                    )
+                )
+
+            ex_sd = CommandExecutor(
+                catalog=catalog,
+                popen_fn=lambda args, **kw: popen_calls.append(args),
+                file_exists_fn=lambda _p: True,
+                intent_router=IntentRouter(
+                    client=OllamaIntentClient(opener_fn=_slow_shutdown_opener, cooldown_s=0.0),
+                    catalog=catalog,
+                ),
+            )
+            assistant = TetAssistant(
+                ui=_FakeUI(),
+                hotkey_monitor=_FakeHotkeyMonitor(),
+                command_executor=ex_sd,
+            )
+            assistant._set_state("LISTENING")
+            assistant.transcribe_audio = lambda _a, initial_prompt=None: "I need to write a quick note"
+            seg = SpeechSegment(1, np.zeros(1600, dtype=np.float32), 4, 0.1, 0.1)
+            worker = threading.Thread(target=lambda: assistant.process_segment(seg), daemon=True)
+            worker.start()
+            self.assertTrue(entered2.wait(timeout=2.0))
+            assistant.stop()
+            release2.set()
+            worker.join(timeout=2.0)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(assistant.state, "THINKING")  # Stopped cleanly before returning to IDLE/executing
+
+    def test_live_qwen35_4b_integrated_command_executor_pipeline(self):
+        from intent_router import IntentRouter
+        from ollama_intent_client import OllamaIntentClient
+        from virtual_desktop_controller import VirtualDesktopController, VirtualDesktopState
+        from window_controller import SW_MAXIMIZE, SW_SHOWMINNOACTIVE, WindowInfo
+        import uuid
+
+        client = OllamaIntentClient(model="qwen3.5:4b", timeout_s=30.0)
+        ok, models, err = client.is_available(timeout_s=2.0)
+        if not ok or not any(m.startswith("qwen3.5:4b") for m in models):
+            self.skipTest(f"Ollama qwen3.5:4b unavailable: {err or models}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            catalog, paths = _build_mock_catalog(Path(tmp))
+            single_entries = tuple(
+                e for e in catalog.entries if e.executable_path != paths["vscode_sys"]
+            )
+            alias_idx = dict(catalog.alias_index)
+            vscode_single = next(
+                e for e in single_entries if e.executable_path == paths["vscode_user"]
+            )
+            for k in ("visual studio code", "vs code", "vscode"):
+                alias_idx[k] = (vscode_single,)
+            clean_catalog = type(catalog)(
+                entries=single_entries,
+                alias_index=alias_idx,
+                rejected_entries=catalog.rejected_entries,
+                stats=catalog.stats,
+            )
+
+            popen_calls = []
+            win_events = []
+            vd_hotkeys = []
+            d1 = uuid.UUID("00000000-0000-0000-0000-000000000001")
+            d2 = uuid.UUID("00000000-0000-0000-0000-000000000002")
+            vd_state = {"idx": 1}
+
+            win_ctrl = WindowController(
+                window_enumerator=lambda: [
+                    WindowInfo(101, 1101, "Google Chrome", "Chrome_WidgetWin_1", str(paths["chrome"]), "chrome.exe"),
+                    WindowInfo(102, 1102, "Notepad", "Notepad", str(paths["notepad"]), "notepad.exe"),
+                    WindowInfo(
+                        103,
+                        1103,
+                        "Mozilla Firefox",
+                        "ApplicationFrameWindow",
+                        "",
+                        "applicationframehost.exe",
+                        child_aumids=("mozilla.firefox_n80bbvh6b1yt2!app",),
+                    ),
+                ],
+                post_close_fn=lambda hwnd: (win_events.append(("close", hwnd)) or True),
+                show_window_fn=lambda hwnd, cmd: (win_events.append(("show", hwnd, cmd)) or True),
+                focus_window_fn=lambda hwnd: (win_events.append(("focus", hwnd)) or True, None),
+                foreground_window_fn=lambda: 999,
+                current_pid_fn=lambda: 9999,
+            )
+            def _live_vd_hotkey(hk: str) -> bool:
+                vd_hotkeys.append(hk)
+                if hk == "next":
+                    vd_state["idx"] = 2
+                elif hk == "previous":
+                    vd_state["idx"] = 1
+                return True
+
+            vd_ctrl = VirtualDesktopController(
+                state_reader=lambda: VirtualDesktopState(
+                    (d1, d2), d1 if vd_state["idx"] == 1 else d2, vd_state["idx"]
+                ),
+                hotkey_sender=_live_vd_hotkey,
+                sleep_fn=lambda _s: None,
+                verify_timeout_s=0.0,
+            )
+            executor = CommandExecutor(
+                catalog=clean_catalog,
+                popen_fn=lambda args, **kw: popen_calls.append(args),
+                aumid_activator_fn=lambda *_a: 0,
+                file_exists_fn=lambda _p: True,
+                window_controller=win_ctrl,
+                virtual_desktop_controller=vd_ctrl,
+                intent_router=IntentRouter(
+                    client=client,
+                    catalog=clean_catalog,
+                    desktop_count_provider=lambda: 2,
+                ),
+            )
+
+            # Verify all 8 Section 4E examples through integrated CommandExecutor
+            r1 = executor.execute("I want to practise Python. Open my coding environment.")
+            self.assertTrue(r1.executed, r1)
+            self.assertIn("code.exe", popen_calls[-1][0].lower())
+
+            r2 = executor.execute("Bring Notepad to the front.")
+            self.assertTrue(r2.executed, r2)
+            self.assertIn(("focus", 102), win_events)
+
+            r3 = executor.execute("I don't need Firefox anymore. Close it.")
+            self.assertTrue(r3.requires_confirmation, r3)
+            self.assertIsNotNone(r3.pending_action)
+            r3_confirm = executor.confirm_pending_action(r3.pending_action)
+            self.assertTrue(r3_confirm.executed, r3_confirm)
+            self.assertIn(("close", 103), win_events)
+
+            r4 = executor.execute("Make Chrome disappear for a while.")
+            self.assertTrue(r4.executed, r4)
+            self.assertIn(("show", 101, SW_SHOWMINNOACTIVE), win_events)
+
+            r5 = executor.execute("I need Chrome full screen.")
+            self.assertTrue(r5.executed, r5)
+            self.assertIn(("show", 101, SW_MAXIMIZE), win_events)
+
+            r6 = executor.execute("Show me my desktops.")
+            self.assertTrue(r6.executed, r6)
+            self.assertIn("task_view", vd_hotkeys)
+
+            r7 = executor.execute("Move to my second desktop.")
+            self.assertTrue(r7.executed, r7)
+            self.assertIn("next", vd_hotkeys)
+
+            r8 = executor.execute("I'm bored. Talk to me.")
+            self.assertTrue(r8.matched, r8)
+            self.assertFalse(r8.executed, r8)
+            self.assertEqual(r8.command_name, "general_conversation")
 
 
 if __name__ == "__main__":
