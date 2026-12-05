@@ -871,6 +871,11 @@ class CommandExecutor:
             )
         return self._intent_router
 
+    def clear_conversation_history(self) -> None:
+        """Clear session-only conversational history if an IntentRouter is active."""
+        if self._intent_router is not None:
+            self._intent_router.clear_history()
+
     def confirm_pending_action(self, pending: PendingIntentAction) -> CommandResult:
         """Execute a previously gated sensitive action after explicit user confirmation."""
         if pending.intent != "CLOSE_APPLICATION" or not pending.target:
@@ -1126,3 +1131,18 @@ class CommandExecutor:
             message=f"Opened {target.display_name}.",
             launch_method="executable",
         )
+
+
+_BRACKETED_PATH_RE = re.compile(r"\s*\[[^\]]+\]")
+
+
+def format_spoken_feedback(result: CommandResult) -> str:
+    """Build a concise, natural spoken response from a CommandResult without leaking paths/JSON."""
+    if not result or not result.message:
+        return ""
+    if not result.matched:
+        return "Sorry, I didn't understand that command."
+    cleaned = _BRACKETED_PATH_RE.sub("", result.message).strip()
+    if result.requires_confirmation:
+        return f"{cleaned} Say yes to confirm or no to cancel."
+    return cleaned

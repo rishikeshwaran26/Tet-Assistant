@@ -61,13 +61,17 @@ Tet is a Windows desktop voice assistant prototype built with Python, PySide6, F
 - **Hybrid Voice Execution Pipeline (`my_assistant/tet.py`, `my_assistant/command_executor.py`):**
   - **Rule-Based Fast-Path First:** Direct commands (`Open Chrome`, `Close Notepad`, `Minimize Calculator`, `Show desktops`, `Switch to desktop 2`) continue to match deterministically with **zero** Ollama calls and work even when Ollama is stopped.
   - **Local AI Fallback (`IntentRouter` + `OllamaIntentClient`):** Unmatched natural-language requests (e.g., `"I want to practise Python. Open my coding environment."`, `"Bring Notepad to the front."`, `"Make Chrome disappear for a while."`, `"I need Chrome full screen."`, `"Show me my desktops."`, `"Move to my second desktop."`) are classified via local `http://127.0.0.1:11434/api/chat` (`qwen3.5:4b`, `temperature=0.0`, `think=False`, `num_ctx=2048`, `keep_alive="10m"`), validated deterministically, and routed exclusively through existing `AppCatalog`, `WindowController`, and `VirtualDesktopController` APIs.
-  - **Safety & Confirmation Flow:** `OllamaIntentClient` enforces single-flight non-overlapping requests and a `15 s` offline/timeout cooldown without blocking microphone capture (`AudioCapture` / `SpeechSegmenter`). AI-inferred `CLOSE_APPLICATION` (e.g., `"I don't need Firefox anymore. Close it."`) requires explicit `"Yes"`/`"No"` confirmation in `TetAssistant` before calling `WM_CLOSE`; `GENERAL_CONVERSATION` returns a text/log reply with no desktop action and no TTS; `UNKNOWN`, low-confidence (`< 0.70`), ambiguous, bulk, shell, and protected OS targets are refused cleanly.
+  - **Safety & Confirmation Flow:** `OllamaIntentClient` enforces single-flight non-overlapping requests and a `15 s` offline/timeout cooldown without blocking microphone capture (`AudioCapture` / `SpeechSegmenter`). AI-inferred `CLOSE_APPLICATION` (e.g., `"I don't need Firefox anymore. Close it."`) requires explicit `"Yes"`/`"No"` confirmation in `TetAssistant` before calling `WM_CLOSE`; `GENERAL_CONVERSATION` returns a conversational reply and speaks it aloud via `TTSService`; `UNKNOWN`, low-confidence (`< 0.70`), ambiguous, bulk, shell, and protected OS targets are refused cleanly.
+- **Phase 3 Step 4 — Voice Response & Conversational Intelligence:**
+  - **Local Text-to-Speech (`tts_service.py`):** Synthesizes responses offline via Windows `System.Speech` (PowerShell reading UTF-8 text from `stdin` into a temporary WAV, then streaming 16-bit PCM chunks through `sounddevice.OutputStream`) using `Microsoft Zira Desktop` by default (`Microsoft David Desktop` configurable). Emits real-time RMS `response_level` values for the UI waveform, supports immediate interruption (`interrupt_speech()`, Left Ctrl hold), and enforces single-active-playback + temporary WAV cleanup.
+  - **Feedback Gating & Memory:** `SpeechSegmenter.set_muted()` + `AudioCapture.clear_preroll()` mute microphone wake/command segmentation during TTS playback without restarting the physical input stream. `IntentRouter` retains a bounded `3`-turn session-only in-memory conversation history for `GENERAL_CONVERSATION` follow-ups.
+  - **UI `RESPONDING` Lifecycle:** `TetAssistant` transitions through `RESPONDING` while speaking (`response_level` drives the waveform), then `COMPLETED` and `IDLE` auto-hide once playback finishes or is interrupted.
 - **Ollama Startup Requirements:**
   - Start the local Ollama service before launching Tet so natural-language intent fallback is available (`ollama list` should include `qwen3.5:4b`; if Ollama is not running, Tet falls back cleanly to Phase 2.5 deterministic commands).
 - **Multi-Installation Disambiguation (`my_assistant/app_discovery.py`, `my_assistant/intent_router.py`):** Same-executable duplicates merge cleanly, while genuinely separate installations sharing a display name (such as per-user and system-wide `Visual Studio Code` installs) stay safely separate, display distinct `(User install)` / `(System install)` + path labels on ambiguity, and support explicit scoped aliases (e.g. `"Visual Studio Code user install"`, `"VS Code system"`).
 - **Verification & Current Limitations:**
-  - **Automated & Live Ollama Tests:** Verified **`60/60`** tests passing (`tests/`, including VS Code User/System disambiguation tests, standalone `"Tet"` / `"Hey Tet"` / `"Hello Tet"` wake-word tests, mocked `Phase3Step3PipelineIntegrationTests`, `IntentRecognitionUnitTests`, and live `qwen3.5:4b` tests across all 8 natural-language phrases) plus `9/9 (100.0%)` 17-WAV baseline command accuracy (`5/6` wake phrases, `0` noise false triggers). Measured `qwen3.5:4b` (`3.1 GB`, `100% GPU`, `num_ctx=2048`) alongside Faster-Whisper `tiny.en` on the RTX 5050 Laptop GPU (`6032 MiB / 8151 MiB` VRAM used, `~5.87 s` initial reload latency, `~1.45 s` subsequent average).
-  - *Limitations:* Live microphone and physical laptop end-to-end verification of Phase 3 Step 3, standalone `"Tet"` wake activation, and multi-install Visual Studio Code disambiguation awaits manual user testing; no TTS or multi-turn conversation memory is active yet.
+  - **Automated & Live Ollama Tests:** Verified **`72/74`** tests passing (`2` live Ollama tests skipped when the local Ollama server is offline), including **`7/7`** `tests/test_tts_service.py` tests, VS Code User/System disambiguation tests, standalone `"Tet"` / `"Hey Tet"` / `"Hello Tet"` wake-word tests, mocked `Phase3Step3PipelineIntegrationTests`, `IntentRecognitionUnitTests`, and live `qwen3.5:4b` tests across all 8 natural-language phrases when Ollama is running, plus `9/9 (100.0%)` 17-WAV baseline command accuracy (`5/6` wake phrases, `0` noise false triggers). Measured `qwen3.5:4b` (`3.1 GB`, `100% GPU`, `num_ctx=2048`) alongside Faster-Whisper `tiny.en` on the RTX 5050 Laptop GPU (`6032 MiB / 8151 MiB` VRAM used, `~5.87 s` initial reload latency, `~1.45 s` subsequent average).
+  - *Limitations:* Live microphone, Windows SAPI voice output, interruption, and physical laptop end-to-end verification of Phase 3 Step 3 & Step 4, standalone `"Tet"` wake activation, and multi-install Visual Studio Code disambiguation awaits manual user testing.
 
 ### Tet UI v3.0 (Step 1 + Visual Correction) — Borderless Holographic Shell & Global Window Switching
 - **Implemented (`my_assistant/ui/tet_ui.py`, `my_assistant/tet.py`):**
@@ -96,6 +100,7 @@ my_assistant/
 ├── intent_schemas.py             # Phase 3 structured intent types & JSON schema validator
 ├── ollama_intent_client.py       # Phase 3 local-only Ollama HTTP JSON client
 ├── intent_router.py              # Phase 3 safety-gated natural-language intent router
+├── tts_service.py                # Phase 3 Step 4 Windows System.Speech + sounddevice TTS service
 ├── record_baseline_samples.py    # Interactive 17-sample baseline WAV recorder
 ├── benchmark_baseline.py         # Offline segmenter + Whisper accuracy benchmark
 ├── ui/
@@ -107,6 +112,7 @@ my_assistant/
 │   ├── test_command_executor.py
 │   ├── test_intent_recognition.py
 │   ├── test_tet_ui_v3.py
+│   ├── test_tts_service.py
 │   ├── test_virtual_desktop_controller.py
 │   └── test_window_controller.py
 ├── wifi/                   # Campus Wi-Fi & Sophos auto-login utilities

@@ -106,6 +106,24 @@ class SpeechSegmenter:
         self._chunks_since_onset = 0
         self._peak_rms = 0.0
         self._speech_onset_time: float | None = None
+        self._muted = False
+
+    def is_muted(self) -> bool:
+        """Return True when downstream speech segmentation is gated during TTS playback."""
+        with self._lock:
+            return self._muted
+
+    def set_muted(self, muted: bool):
+        """Gate or resume frame segmentation without blocking the audio callback."""
+        with self._lock:
+            self._muted = bool(muted)
+            self._speech_started = False
+            self._frames = []
+            self._active_chunks = 0
+            self._silence_chunks = 0
+            self._chunks_since_onset = 0
+            self._peak_rms = 0.0
+            self._speech_onset_time = None
 
     @property
     def current_threshold(self) -> float:
@@ -133,6 +151,8 @@ class SpeechSegmenter:
         segment_to_queue: SpeechSegment | None = None
 
         with self._lock:
+            if self._muted:
+                return
             now = time.monotonic()
             self._recent_rms.append(rms)
             threshold = self.current_threshold

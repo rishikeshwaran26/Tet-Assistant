@@ -30,6 +30,8 @@ from ollama_intent_client import OllamaIntentClient
 
 
 DEFAULT_MIN_CONFIDENCE = 0.70
+DEFAULT_MAX_HISTORY_TURNS = 3
+DEFAULT_MAX_HISTORY_CHARS = 240
 
 _SHELL_METACHAR_PATTERN = re.compile(r"[&|;$`<>{}()\\/=\[\]*~]")
 
@@ -122,6 +124,7 @@ def build_intent_system_prompt(
         "Rules:\n"
         "- Map 'coding environment' or 'Python IDE' to 'Visual Studio Code' if installed.\n"
         "- If the user specifies User install or System install for an app, include 'user' or 'system' in target (e.g. 'Visual Studio Code user install'). Otherwise keep target as the base name.\n"
+        "- Use recent conversation messages to resolve follow-up pronouns (e.g. 'it', 'that') in GENERAL_CONVERSATION replies concisely.\n"
         "- Never invent executable paths or shell commands.\n"
         "- If a request is ambiguous or dangerous, set intent='UNKNOWN', needs_clarification=true, and explain in reply.\n"
     )
@@ -138,12 +141,45 @@ class IntentRouter:
         catalog_provider: Callable[[], AppCatalog] | None = None,
         desktop_count_provider: Callable[[], int | None] | None = None,
         min_confidence: float = DEFAULT_MIN_CONFIDENCE,
+        max_history_turns: int = DEFAULT_MAX_HISTORY_TURNS,
     ):
         self._client = client or OllamaIntentClient()
         self._catalog = catalog
         self._catalog_provider = catalog_provider or discover_applications
         self._desktop_count_provider = desktop_count_provider
         self._min_confidence = float(min_confidence)
+        self._max_history_turns = max(0, int(max_history_turns))
+        self._history: list[tuple[str, str]] = []
+
+    def get_conversation_history(self) -> tuple[tuple[str, str], ...]:
+        """Return bounded in-memory `(user_text, assistant_reply)` turns."""
+        return tuple(self._history)
+
+    def clear_history(self) -> None:
+        """Clear session-only conversational history (e.g. on shutdown)."""
+        self._history.clear()
+
+    def _build_history_messages(self) -> list[dict[str, str]]:
+        if self._max_history_turns <= 0 or not self._history:
+            return []
+        messages: list[dict[str, str]] = []
+        for user_msg, assistant_msg in self._history[-self._max_history_turns :]:
+            messages.append({"role": "user", "content": user_msg[:DEFAULT_MAX_HISTORY_CHARS]})
+            messages.append({"role": "assistant", "content": assistant_msg[:DEFAULT_MAX_HISTORY_CHARS]})
+        return messages
+
+    def _record_conversation_turn(self, user_text: str, assistant_reply: str) -> None:
+        if self._max_history_turns <= 0:
+            return
+        u = " ".join(user_text.strip().split())[:DEFAULT_MAX_HISTORY_CHARS]
+        a = " ".join(assistant_reply.strip().split())[:DEFAULT_MAX_HISTORY_CHARS]
+        if not u or not a:
+            return
+        if self._history and self._history[-1] == (u, a):
+            return
+        self._history.append((u, a))
+        if len(self._history) > self._max_history_turns:
+            self._history = self._history[-self._max_history_turns :]
 
     def _get_catalog(self) -> AppCatalog | None:
         if self._catalog is None and self._catalog_provider is not None:
@@ -199,8 +235,13 @@ class IntentRouter:
         catalog = self._get_catalog()
         desktop_count = self._get_desktop_count()
         system_prompt = build_intent_system_prompt(catalog, desktop_count=desktop_count)
+        history_messages = self._build_history_messages()
 
-        client_res = self._client.classify_intent(cleaned, system_prompt=system_prompt)
+        client_res = self._client.classify_intent(
+            cleaned,
+            system_prompt=system_prompt,
+            history_messages=history_messages,
+        )
         if not client_res.ok or client_res.prediction is None:
             return IntentRoutingDecision(
                 original_text=raw_text,
@@ -239,6 +280,8 @@ class IntentRouter:
     ) -> IntentRoutingDecision:
         # 1. Non-action intents NEVER execute desktop actions regardless of confidence
         if prediction.intent == "GENERAL_CONVERSATION":
+            reply_msg = prediction.reply or "How can I help you?"
+            self._record_conversation_turn(raw_text, reply_msg)
             return IntentRoutingDecision(
                 original_text=raw_text,
                 intent="GENERAL_CONVERSATION",
@@ -248,7 +291,7 @@ class IntentRouter:
                 action_allowed=False,
                 requires_confirmation=False,
                 needs_clarification=False,
-                message=prediction.reply or "How can I help you?",
+                message=reply_msg,
                 source="ollama",
                 raw_json=raw_json,
                 latency_ms=latency_ms,

@@ -148,6 +148,11 @@ class AudioCapture:
         with self._preroll_lock:
             return [chunk.copy() for chunk in self._preroll]
 
+    def clear_preroll(self):
+        """Discard stale pre-roll audio chunks (e.g. after TTS speaker playback)."""
+        with self._preroll_lock:
+            self._preroll.clear()
+
     def start(self) -> bool:
         """Start the single background microphone stream if not already running."""
         with self._lifecycle_lock:

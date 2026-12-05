@@ -8,8 +8,14 @@ from PySide6.QtCore import QObject, Signal
 from PySide6.QtWidgets import QApplication
 
 from audio_capture import AudioCapture
-from command_executor import CommandExecutor, PendingIntentAction, normalize_command_text
+from command_executor import (
+    CommandExecutor,
+    PendingIntentAction,
+    format_spoken_feedback,
+    normalize_command_text,
+)
 from hotkey_monitor import LeftCtrlMonitor
+from tts_service import TTSService, sanitize_spoken_text
 from ui.tet_ui import TetUI
 from wake_detector import SpeechSegment, SpeechSegmenter, normalize_and_match_wake_phrase
 from whisper_loader import (
@@ -42,6 +48,7 @@ class TetSignals(QObject):
     state_changed = Signal(str)
     model_error = Signal(str)
     hotkey_enabled = Signal(bool)
+    response_level = Signal(float)
 
 
 # ============================================================
@@ -56,6 +63,8 @@ class TetAssistant:
         listening_timeout_seconds: float = LISTENING_TIMEOUT_SECONDS,
         hotkey_monitor: LeftCtrlMonitor | None = None,
         command_executor: CommandExecutor | None = None,
+        tts_service: TTSService | None = None,
+        enable_tts: bool = True,
     ):
         self.ui = ui
         self.running = True
@@ -68,10 +77,13 @@ class TetAssistant:
         self._last_processed_segment_id = 0
         self._pending_confirmation: PendingIntentAction | None = None
         self.command_executor = command_executor or CommandExecutor(enable_ai_intent=True)
+        self.tts_service = tts_service if tts_service is not None else (TTSService() if enable_tts else None)
 
         self.signals = TetSignals()
         self.signals.state_changed.connect(self.ui.set_state)
         self.signals.model_error.connect(self._handle_model_error)
+        if hasattr(self.ui, "set_response_level"):
+            self.signals.response_level.connect(self.ui.set_response_level)
 
         self.audio_capture = AudioCapture()
         self.audio_capture.signals.audio_level.connect(self.ui.set_audio_level)
@@ -115,6 +127,8 @@ class TetAssistant:
             self.ui.set_activation_progress(progress)
 
     def _on_hotkey_holding_changed(self, holding: bool):
+        if holding:
+            self.interrupt_speech()
         with self._state_lock:
             current_state = self.state
             if holding and current_state == "IDLE":
@@ -168,6 +182,17 @@ class TetAssistant:
         print(f"Whisper {DEFAULT_MODEL_NAME} loaded.")
         if self._stop_event.is_set():
             return False
+
+        if self.tts_service is not None and not self.tts_service.is_available():
+            if self.tts_service.initialize():
+                print(f"TTS ready ({self.tts_service.voice_name}).")
+            else:
+                print(
+                    f"[WARNING] TTS unavailable: {self.tts_service.last_error}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
         self._set_state("IDLE")
         return True
 
@@ -201,6 +226,36 @@ class TetAssistant:
             initial_prompt=initial_prompt,
             normalize=True,
         )
+
+    def interrupt_speech(self) -> None:
+        """Immediately stop active TTS playback and restore microphone gating."""
+        if self.tts_service is not None:
+            self.tts_service.interrupt()
+        self.signals.response_level.emit(0.0)
+        self.audio_capture.clear_preroll()
+        self.segmenter.set_muted(False)
+
+    def _speak_response(self, text: str) -> None:
+        """Speak sanitized `text` aloud while gating the microphone and driving RESPONDING."""
+        spoken = sanitize_spoken_text(text)
+        if not spoken or self.tts_service is None or not self.tts_service.is_available():
+            return
+        if self._stop_event.is_set():
+            return
+
+        self.segmenter.set_muted(True)
+        self.audio_capture.clear_preroll()
+        self.signals.state_changed.emit("RESPONDING")
+        try:
+            self.tts_service.speak(
+                spoken,
+                on_level=self.signals.response_level.emit,
+                blocking=True,
+            )
+        finally:
+            self.signals.response_level.emit(0.0)
+            self.audio_capture.clear_preroll()
+            self.segmenter.set_muted(False)
 
     def _emit_command_result(self, result):
         if result.ambiguous:
@@ -238,13 +293,20 @@ class TetAssistant:
                         if self._stop_event.is_set():
                             return
                         self._emit_command_result(result)
+                        self._speak_response(format_spoken_feedback(result))
+                        if self._stop_event.is_set():
+                            return
                         with self._state_lock:
                             self.state = "IDLE"
                             self._listening_started_at = None
                         self.signals.state_changed.emit("COMPLETED")
                         return
                     if norm in _CONFIRM_NO_PHRASES:
-                        print(f"[COMMAND] Cancelled closing {pending.target}.", flush=True)
+                        cancel_msg = f"Cancelled closing {pending.target}."
+                        print(f"[COMMAND] {cancel_msg}", flush=True)
+                        self._speak_response(cancel_msg)
+                        if self._stop_event.is_set():
+                            return
                         with self._state_lock:
                             self.state = "IDLE"
                             self._listening_started_at = None
@@ -260,10 +322,16 @@ class TetAssistant:
                         f"[CONFIRMATION REQUIRED] {result.message} Say 'Yes' to confirm or 'No' to cancel.",
                         flush=True,
                     )
+                    self._speak_response(format_spoken_feedback(result))
+                    if self._stop_event.is_set():
+                        return
                     self._set_state("LISTENING", reset_listening_timer=True)
                     return
 
                 self._emit_command_result(result)
+                self._speak_response(format_spoken_feedback(result))
+                if self._stop_event.is_set():
+                    return
                 with self._state_lock:
                     self.state = "IDLE"
                     self._listening_started_at = None
@@ -297,6 +365,10 @@ class TetAssistant:
     def stop(self):
         self.running = False
         self._stop_event.set()
+        if self.tts_service is not None:
+            self.tts_service.shutdown()
+        if hasattr(self.command_executor, "clear_conversation_history"):
+            self.command_executor.clear_conversation_history()
         self.signals.hotkey_enabled.emit(False)
         self.hotkey_monitor.stop()
         self.audio_capture.set_frame_callback(None)

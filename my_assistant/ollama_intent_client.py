@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import json
 import threading
 import time
-from typing import Any, Callable, Literal
+from typing import Any, Callable, Literal, Sequence
 import urllib.error
 from urllib.parse import urlparse
 import urllib.request
@@ -109,6 +109,7 @@ class OllamaIntentClient:
         utterance: str,
         *,
         system_prompt: str,
+        history_messages: Sequence[dict[str, str]] | None = None,
         model: str | None = None,
         timeout_s: float | None = None,
     ) -> OllamaClientResult:
@@ -139,6 +140,7 @@ class OllamaIntentClient:
             return self._classify_intent_locked(
                 cleaned_utterance,
                 system_prompt=system_prompt,
+                history_messages=history_messages,
                 model=model,
                 timeout_s=timeout_s,
             )
@@ -150,16 +152,25 @@ class OllamaIntentClient:
         cleaned_utterance: str,
         *,
         system_prompt: str,
+        history_messages: Sequence[dict[str, str]] | None = None,
         model: str | None = None,
         timeout_s: float | None = None,
     ) -> OllamaClientResult:
+        messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
+        if history_messages:
+            for item in history_messages:
+                if (
+                    isinstance(item, dict)
+                    and item.get("role") in ("user", "assistant")
+                    and isinstance(item.get("content"), str)
+                    and item["content"].strip()
+                ):
+                    messages.append({"role": item["role"], "content": item["content"].strip()})
+        messages.append({"role": "user", "content": cleaned_utterance})
 
         payload: dict[str, Any] = {
             "model": model or self.model,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": cleaned_utterance},
-            ],
+            "messages": messages,
             "stream": False,
             "think": False,
             "format": INTENT_JSON_SCHEMA,
