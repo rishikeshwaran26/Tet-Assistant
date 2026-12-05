@@ -141,6 +141,7 @@ class TetAssistant:
 
         self.ui.set_activation_progress(0.0)
         print("Left Ctrl held for 5s! Entering LISTENING.", flush=True)
+        self.signals.state_changed.emit("ACTIVATED")
         self.signals.state_changed.emit("LISTENING")
 
     def initialize_model(self) -> bool:
@@ -237,11 +238,17 @@ class TetAssistant:
                         if self._stop_event.is_set():
                             return
                         self._emit_command_result(result)
-                        self._set_state("IDLE")
+                        with self._state_lock:
+                            self.state = "IDLE"
+                            self._listening_started_at = None
+                        self.signals.state_changed.emit("COMPLETED")
                         return
                     if norm in _CONFIRM_NO_PHRASES:
                         print(f"[COMMAND] Cancelled closing {pending.target}.", flush=True)
-                        self._set_state("IDLE")
+                        with self._state_lock:
+                            self.state = "IDLE"
+                            self._listening_started_at = None
+                        self.signals.state_changed.emit("COMPLETED")
                         return
 
                 result = self.command_executor.execute(text)
@@ -257,7 +264,11 @@ class TetAssistant:
                     return
 
                 self._emit_command_result(result)
-                self._set_state("IDLE")
+                with self._state_lock:
+                    self.state = "IDLE"
+                    self._listening_started_at = None
+                    self._pending_confirmation = None
+                self.signals.state_changed.emit("COMPLETED")
             else:
                 print("No intelligible speech heard; still listening.", flush=True)
                 self._set_state("LISTENING", reset_listening_timer=False)
@@ -280,6 +291,7 @@ class TetAssistant:
             print("Wake phrase detected! Entering LISTENING.", flush=True)
             if trailing:
                 print(f"Trailing speech captured: {trailing}", flush=True)
+            self.signals.state_changed.emit("ACTIVATED")
             self._set_state("LISTENING")
 
     def stop(self):
@@ -350,7 +362,6 @@ class TetAssistant:
 def main():
     app = QApplication(sys.argv)
     ui = TetUI()
-    ui.show()
 
     assistant = TetAssistant(ui)
 

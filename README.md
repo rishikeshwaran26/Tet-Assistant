@@ -69,6 +69,15 @@ Tet is a Windows desktop voice assistant prototype built with Python, PySide6, F
   - **Automated & Live Ollama Tests:** Verified **`60/60`** tests passing (`tests/`, including VS Code User/System disambiguation tests, standalone `"Tet"` / `"Hey Tet"` / `"Hello Tet"` wake-word tests, mocked `Phase3Step3PipelineIntegrationTests`, `IntentRecognitionUnitTests`, and live `qwen3.5:4b` tests across all 8 natural-language phrases) plus `9/9 (100.0%)` 17-WAV baseline command accuracy (`5/6` wake phrases, `0` noise false triggers). Measured `qwen3.5:4b` (`3.1 GB`, `100% GPU`, `num_ctx=2048`) alongside Faster-Whisper `tiny.en` on the RTX 5050 Laptop GPU (`6032 MiB / 8151 MiB` VRAM used, `~5.87 s` initial reload latency, `~1.45 s` subsequent average).
   - *Limitations:* Live microphone and physical laptop end-to-end verification of Phase 3 Step 3, standalone `"Tet"` wake activation, and multi-install Visual Studio Code disambiguation awaits manual user testing; no TTS or multi-turn conversation memory is active yet.
 
+### Tet UI v3.0 (Step 1) — Floating Glass Shell, Visibility & State Management
+- **Implemented (`my_assistant/ui/tet_ui.py`, `my_assistant/tet.py`):**
+  - Replaced the always-visible taskbar orb bar with a compact dark translucent glass floating overlay centered above the Windows taskbar (`cyan`/`blue`/`purple` holographic accents, symmetric audio-reactive waveform bars, `Tet` identity indicator, minimal state label, and a reserved `avatar_host` container ready for Step 2's `QtQuick3D` 3D avatar).
+  - **Lifecycle & Auto-Hide:** Starts **completely hidden** in `IDLE` (animation timer stopped); fades in smoothly (`QPropertyAnimation` on `windowOpacity`) on `ACTIVATED` / `ACTIVATING`; stays visible through `LISTENING`, `THINKING`, and `RESPONDING` (with `set_response_level()` prepared for future TTS); enters `COMPLETED` with a single-shot 3-second `QTimer` auto-hide back to hidden `IDLE` (immediately cancelled on re-activation).
+  - **Click-Through & Tray Preserved:** Keeps Win32 `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` (re-applied on every `showEvent()`), zero clickable controls on the floating overlay, and system tray **Status / Quit** menu.
+- **Automated vs. Physical Verification:**
+  - **Automated:** Verified **`5/5`** new `TetUIv3Step1Tests` (`tests/test_tet_ui_v3.py`, including Win32 extended click-through/translucent style assertions) and **`63/63`** offline/UI tests passing in the full suite (`65` total with `2` live Ollama tests skipped when the local Ollama server is not running).
+  - **Physical:** Live Windows 11 desktop transparency, focus-safety, wake/command 3-second auto-hide, and rapid re-wake behavior await manual user verification.
+
 ## Project Structure
 
 ```text
@@ -88,13 +97,14 @@ my_assistant/
 ├── record_baseline_samples.py    # Interactive 17-sample baseline WAV recorder
 ├── benchmark_baseline.py         # Offline segmenter + Whisper accuracy benchmark
 ├── ui/
-│   ├── tet_ui.py                 # Click-through taskbar visualizer & tray icon
+│   ├── tet_ui.py                 # Click-through floating glass shell & tray controller (v3.0 Step 1)
 │   └── tet_ui_backup.py          # Original standalone UI prototype
 ├── tests/
 │   ├── test_app_discovery.py
 │   ├── test_baseline_tools.py
 │   ├── test_command_executor.py
 │   ├── test_intent_recognition.py
+│   ├── test_tet_ui_v3.py
 │   ├── test_virtual_desktop_controller.py
 │   └── test_window_controller.py
 ├── wifi/                   # Campus Wi-Fi & Sophos auto-login utilities
