@@ -8,12 +8,9 @@ from PySide6.QtGui import (
     QColor,
     QFont,
     QIcon,
-    QLinearGradient,
     QPainter,
-    QPainterPath,
     QPen,
     QPixmap,
-    QPolygonF,
     QRadialGradient,
 )
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon, QVBoxLayout, QWidget
@@ -495,7 +492,7 @@ class TetUI(QWidget):
         self.update()
 
     # ─────────────────────────────────
-    # PAINTING (GLASS SHELL + PLACEHOLDERS)
+    # PAINTING (TRANSPARENT HOLOGRAPHIC OVERLAY)
     # ─────────────────────────────────
 
     def paintEvent(self, _event):
@@ -509,71 +506,45 @@ class TetUI(QWidget):
             w = float(self.width())
             h = float(self.height())
             cx = w * 0.5
-            cy = h * 0.46
+            cy = h * 0.44
             color = self._current_color
             energy = self._smooth_energy
 
-            # 1. Chamfered dark-glass floating shell
-            pad_x = 12.0
-            pad_top = 8.0
-            pad_bot = 10.0
-            bevel = 18.0
-            shell = QPolygonF(
-                [
-                    QPointF(pad_x + bevel, pad_top),
-                    QPointF(w - pad_x - bevel, pad_top),
-                    QPointF(w - pad_x, pad_top + bevel),
-                    QPointF(w - pad_x - 8.0, h - pad_bot - bevel * 0.7),
-                    QPointF(w - pad_x - bevel * 1.6, h - pad_bot),
-                    QPointF(pad_x + bevel * 1.6, h - pad_bot),
-                    QPointF(pad_x + 8.0, h - pad_bot - bevel * 0.7),
-                    QPointF(pad_x, pad_top + bevel),
-                ]
-            )
-
-            bg_grad = QLinearGradient(0.0, pad_top, 0.0, h - pad_bot)
-            bg_grad.setColorAt(0.0, QColor(8, 18, 34, 218))
-            bg_grad.setColorAt(0.6, QColor(10, 22, 42, 206))
-            bg_grad.setColorAt(1.0, QColor(18, 16, 40, 215))
-
-            painter.setBrush(bg_grad)
-            border_grad = QLinearGradient(pad_x, pad_top, w - pad_x, h - pad_bot)
-            border_grad.setColorAt(0.0, QColor(0, 229, 255, 200))
-            border_grad.setColorAt(0.5, QColor(59, 130, 246, 215))
-            border_grad.setColorAt(1.0, QColor(168, 85, 247, 195))
-            painter.setPen(QPen(border_grad, 1.6))
-            painter.drawPolygon(shell)
-
-            # Subtle inner cyan/purple bottom accent line
-            accent_pen = QPen(QColor(168, 85, 247, int(110 + energy * 90)), 1.4)
-            painter.setPen(accent_pen)
-            painter.drawLine(
-                QPointF(pad_x + bevel * 2.0, h - pad_bot - 1.0),
-                QPointF(w - pad_x - bevel * 2.0, h - pad_bot - 1.0),
-            )
-
-            # 2. Small non-interactive Tet identity indicator (top-left)
-            dot_x = pad_x + 22.0
-            dot_y = pad_top + 14.0
-            painter.setPen(Qt.NoPen)
-            painter.setBrush(QColor(0, 229, 255, 235))
-            painter.drawEllipse(QPointF(dot_x, dot_y), 3.6, 3.6)
-
-            id_font = QFont("Segoe UI", 9, QFont.DemiBold)
-            painter.setFont(id_font)
-            painter.setPen(QColor(215, 242, 255, 225))
-            painter.drawText(QRectF(dot_x + 9.0, dot_y - 9.0, 48.0, 18.0), Qt.AlignVCenter | Qt.AlignLeft, "Tet")
-
-            # 3. Symmetric waveform placeholders flanking the central avatar host
+            # 1. Soft ambient holographic glow directly over the transparent desktop (no enclosing card/border)
             host_rect = self.avatar_host.geometry()
-            left_span = max(36.0, host_rect.left() - (pad_x + 26.0))
-            right_span = max(36.0, (w - pad_x - 26.0) - host_rect.right())
+            aura_r = max(54.0, min(host_rect.width(), host_rect.height()) * 0.72)
+            aura = QRadialGradient(cx, cy, aura_r)
+            c0 = QColor(0, 229, 255, int(65 + energy * 60))
+            c1 = QColor(color.red(), color.green(), color.blue(), int(35 + energy * 40))
+            c2 = QColor(168, 85, 247, 0)
+            aura.setColorAt(0.0, c0)
+            aura.setColorAt(0.5, c1)
+            aura.setColorAt(1.0, c2)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(aura)
+            painter.drawEllipse(QPointF(cx, cy), aura_r, aura_r * 0.85)
+
+            # 2. Orbiting holographic rings & particles around the central avatar zone
+            # (Visual structure prepared for Step 2 QtQuick3D 3D avatar insertion)
+            self._paint_holographic_rings_and_particles(
+                painter,
+                cx,
+                cy,
+                min(host_rect.width(), host_rect.height()),
+                color,
+                energy,
+            )
+
+            # 3. Symmetric audio-reactive waveform flanking the central avatar zone
+            margin_x = 24.0
+            left_span = max(36.0, host_rect.left() - margin_x)
+            right_span = max(36.0, (w - margin_x) - host_rect.right())
             wave_amp = self.smooth_audio_level if self.state == "LISTENING" else (
                 self.smooth_response_level if self.state == "RESPONDING" else energy * 0.45
             )
             self._paint_side_waveform(
                 painter,
-                start_x=host_rect.left() - 8.0,
+                start_x=host_rect.left() - 6.0,
                 span=left_span,
                 direction=-1.0,
                 cy=cy,
@@ -582,7 +553,7 @@ class TetUI(QWidget):
             )
             self._paint_side_waveform(
                 painter,
-                start_x=host_rect.right() + 8.0,
+                start_x=host_rect.right() + 6.0,
                 span=right_span,
                 direction=1.0,
                 cy=cy,
@@ -590,24 +561,19 @@ class TetUI(QWidget):
                 level=wave_amp,
             )
 
-            # 4. Central 3D avatar placeholder (only drawn when Step 2 3D child is not mounted)
-            if self._avatar_layout.count() == 0:
-                self._paint_avatar_placeholder(painter, cx, cy, min(host_rect.width(), host_rect.height()), color, energy)
-
-            # 5. Optional Left Ctrl activation bar
+            # 4. Optional Left Ctrl activation bar (no enclosing frame)
             if self.state == "ACTIVATING" or self.activation_progress > 0.01:
-                self._paint_activation_bar(painter, cx, h - pad_bot - 6.0, w * 0.42, color)
+                self._paint_activation_bar(painter, cx, h - 28.0, w * 0.38, color)
 
-            # 6. Minimal state label
+            # 5. Minimal floating state label with soft dark halo for readability on any wallpaper
             label_text = STATE_LABELS.get(self.state, self.state.title())
             lbl_font = QFont("Segoe UI", 9, QFont.Medium)
             painter.setFont(lbl_font)
-            painter.setPen(QColor(210, 240, 255, 235))
-            painter.drawText(
-                QRectF(cx - 90.0, h - pad_bot - 24.0, 180.0, 18.0),
-                Qt.AlignCenter,
-                label_text,
-            )
+            label_rect = QRectF(cx - 90.0, h - 24.0, 180.0, 18.0)
+            painter.setPen(QColor(5, 10, 20, 185))
+            painter.drawText(label_rect.translated(0.0, 1.0), Qt.AlignCenter, label_text)
+            painter.setPen(QColor(220, 246, 255, 240))
+            painter.drawText(label_rect, Qt.AlignCenter, label_text)
         finally:
             painter.end()
 
@@ -631,13 +597,13 @@ class TetUI(QWidget):
             bar_h = max(4.0, (6.0 + level * 26.0 * osc) * envelope)
             bx = start_x + direction * (6.0 + idx * step)
             bar_col = QColor(color if idx % 3 != 2 else QColor(168, 85, 247))
-            bar_col.setAlpha(int(120 + level * 120))
-            pen = QPen(bar_col, 2.4)
+            bar_col.setAlpha(int(145 + level * 110))
+            pen = QPen(bar_col, 2.5)
             pen.setCapStyle(Qt.RoundCap)
             painter.setPen(pen)
             painter.drawLine(QPointF(bx, cy - bar_h * 0.5), QPointF(bx, cy + bar_h * 0.5))
 
-    def _paint_avatar_placeholder(
+    def _paint_holographic_rings_and_particles(
         self,
         painter: QPainter,
         cx: float,
@@ -646,44 +612,38 @@ class TetUI(QWidget):
         color: QColor,
         energy: float,
     ):
-        radius = max(24.0, size * 0.36)
-        glow = QRadialGradient(cx, cy, radius * 1.45)
-        c_mid = QColor(color)
-        c_mid.setAlpha(int(75 + energy * 85))
-        c_out = QColor(168, 85, 247, 0)
-        glow.setColorAt(0.0, QColor(0, 229, 255, 130))
-        glow.setColorAt(0.55, c_mid)
-        glow.setColorAt(1.0, c_out)
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(glow)
-        painter.drawEllipse(QPointF(cx, cy), radius * 1.4, radius * 1.4)
+        radius = max(26.0, size * 0.42)
 
-        # Holographic orbital rings (tilted horizontally, animated during THINKING)
+        # Floating orbital holographic rings (tilted horizontally, animated during THINKING)
         painter.save()
-        painter.translate(cx, cy + radius * 0.35)
-        tilt = math.sin(self.phase * 0.8) * 9.0 if self.state == "THINKING" else 0.0
+        painter.translate(cx, cy + radius * 0.28)
+        tilt = math.sin(self.phase * 0.85) * 10.0 if self.state == "THINKING" else 0.0
         painter.rotate(tilt)
-        ring_pen = QPen(QColor(0, 229, 255, 195), 1.6)
+        ring_pen = QPen(QColor(0, 229, 255, int(155 + energy * 75)), 1.6)
         painter.setPen(ring_pen)
         painter.setBrush(Qt.NoBrush)
-        painter.drawEllipse(QPointF(0.0, 0.0), radius * 1.15, radius * 0.34)
-        purple_pen = QPen(QColor(168, 85, 247, 150), 1.2)
+        painter.drawEllipse(QPointF(0.0, 0.0), radius * 1.12, radius * 0.30)
+
+        purple_pen = QPen(QColor(168, 85, 247, int(120 + energy * 75)), 1.2)
         painter.setPen(purple_pen)
-        painter.drawEllipse(QPointF(0.0, 0.0), radius * 1.32, radius * 0.42)
+        painter.drawEllipse(QPointF(0.0, 0.0), radius * 1.32, radius * 0.38)
         painter.restore()
 
-        # Stylized holographic tri-emblem core placeholder
-        tri_r = radius * 0.48
-        tri = QPolygonF(
-            [
-                QPointF(cx - tri_r * 0.85, cy - tri_r * 0.55),
-                QPointF(cx + tri_r * 0.85, cy - tri_r * 0.55),
-                QPointF(cx, cy + tri_r * 0.85),
-            ]
-        )
-        painter.setPen(QPen(QColor(190, 248, 255, 225), 1.8))
-        painter.setBrush(QColor(0, 229, 255, 40))
-        painter.drawPolygon(tri)
+        # Subtle holographic particles orbiting around the central avatar zone
+        particle_count = 10
+        orbit_speed = 1.25 if self.state == "THINKING" else 0.55
+        painter.setPen(Qt.NoPen)
+        for idx in range(particle_count):
+            ang = self.phase * orbit_speed + (idx * 2.0 * math.pi / particle_count)
+            rx = radius * (0.95 + 0.25 * math.sin(idx * 1.7 + self.phase * 0.4))
+            ry = radius * 0.52
+            px = cx + math.cos(ang) * rx
+            py = cy + math.sin(ang) * ry - 4.0
+            p_col = QColor(0, 229, 255) if idx % 3 != 0 else QColor(168, 85, 247)
+            p_col.setAlpha(int(120 + 115 * (0.5 + 0.5 * math.sin(ang))))
+            painter.setBrush(p_col)
+            p_size = 1.8 if idx % 2 == 0 else 1.3
+            painter.drawEllipse(QPointF(px, py), p_size, p_size)
 
     def _paint_activation_bar(self, painter: QPainter, cx: float, y: float, bar_w: float, color: QColor):
         left = cx - bar_w * 0.5

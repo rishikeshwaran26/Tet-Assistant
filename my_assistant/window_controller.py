@@ -26,6 +26,12 @@ SW_MINIMIZE = 6
 SW_SHOWMINNOACTIVE = 7
 SW_RESTORE = 9
 
+INPUT_KEYBOARD = 1
+KEYEVENTF_KEYUP = 0x0002
+VK_TAB = 0x09
+VK_MENU = 0x12
+VK_LSHIFT = 0xA0
+
 GW_OWNER = 4
 GWL_EXSTYLE = -20
 WS_EX_TOOLWINDOW = 0x00000080
@@ -960,3 +966,121 @@ class WindowController:
             message=f"{success_verb} {display_label} ({win.title}).",
             action=action,
         )
+
+
+class _SWITCH_KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", wintypes.WORD),
+        ("wScan", wintypes.WORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class _SWITCH_MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", wintypes.LONG),
+        ("dy", wintypes.LONG),
+        ("mouseData", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class _SWITCH_HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [
+        ("uMsg", wintypes.DWORD),
+        ("wParamL", wintypes.WORD),
+        ("wParamH", wintypes.WORD),
+    ]
+
+
+class _SWITCH_INPUT_UNION(ctypes.Union):
+    _fields_ = [
+        ("ki", _SWITCH_KEYBDINPUT),
+        ("mi", _SWITCH_MOUSEINPUT),
+        ("hi", _SWITCH_HARDWAREINPUT),
+    ]
+
+
+class _SWITCH_INPUT(ctypes.Structure):
+    _fields_ = [
+        ("type", wintypes.DWORD),
+        ("union", _SWITCH_INPUT_UNION),
+    ]
+
+
+def build_window_switch_key_events(
+    direction: Literal["next", "previous"],
+) -> tuple[tuple[int, bool], ...]:
+    """Return `(vk, is_key_up)` sequence for Alt+Tab ('next') or Alt+Shift+Tab ('previous')."""
+    if direction == "next":
+        return (
+            (VK_MENU, False),
+            (VK_TAB, False),
+            (VK_TAB, True),
+            (VK_MENU, True),
+        )
+    if direction == "previous":
+        return (
+            (VK_MENU, False),
+            (VK_LSHIFT, False),
+            (VK_TAB, False),
+            (VK_TAB, True),
+            (VK_LSHIFT, True),
+            (VK_MENU, True),
+        )
+    raise ValueError(f"Unsupported global window switch direction: {direction!r}")
+
+
+def _win32_send_key_events(events: Sequence[tuple[int, bool]]) -> bool:
+    user32 = getattr(getattr(ctypes, "windll", None), "user32", None)
+    if user32 is None or not events:
+        return False
+
+    items = [
+        _SWITCH_INPUT(
+            type=INPUT_KEYBOARD,
+            union=_SWITCH_INPUT_UNION(
+                ki=_SWITCH_KEYBDINPUT(
+                    wVk=vk,
+                    wScan=0,
+                    dwFlags=KEYEVENTF_KEYUP if is_up else 0,
+                    time=0,
+                    dwExtraInfo=0,
+                )
+            ),
+        )
+        for vk, is_up in events
+    ]
+    array_type = _SWITCH_INPUT * len(items)
+    buf = array_type(*items)
+
+    send_input = user32.SendInput
+    send_input.argtypes = [wintypes.UINT, ctypes.POINTER(_SWITCH_INPUT), ctypes.c_int]
+    send_input.restype = wintypes.UINT
+    sent = int(send_input(len(items), buf, ctypes.sizeof(_SWITCH_INPUT)))
+    return sent == len(items)
+
+
+def send_global_window_switch_hotkey(
+    direction: Literal["next", "previous"],
+    *,
+    send_events_fn: Callable[[Sequence[tuple[int, bool]]], bool] | None = None,
+) -> bool:
+    """Safely send Alt+Tab or Alt+Shift+Tab, always releasing modifiers on error."""
+    events = build_window_switch_key_events(direction)
+    sender = send_events_fn or _win32_send_key_events
+    release_events = tuple((vk, True) for vk, is_up in reversed(events) if not is_up)
+    sent_ok = False
+    try:
+        sent_ok = bool(sender(events))
+        return sent_ok
+    finally:
+        if not sent_ok:
+            try:
+                sender(release_events)
+            except OSError:
+                pass

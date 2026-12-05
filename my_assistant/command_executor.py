@@ -5,7 +5,7 @@ import re
 import shutil
 import subprocess
 import threading
-from typing import Callable, Iterable
+from typing import Callable, Iterable, Literal
 
 from app_discovery import (
     AppCatalog,
@@ -26,6 +26,7 @@ from window_controller import (
     WindowAction,
     WindowController,
     format_window_label,
+    send_global_window_switch_hotkey,
 )
 from virtual_desktop_controller import (
     VirtualDesktopCommand,
@@ -65,6 +66,12 @@ SUPPORTED_WINDOW_STATE_VERBS: dict[str, WindowAction] = {
     "restore": "restore",
 }
 SUPPORTED_SWITCH_PREFIXES: tuple[str, ...] = ("switch to ",)
+GLOBAL_WINDOW_SWITCH_COMMANDS: dict[str, Literal["next", "previous"]] = {
+    "switch tab": "next",
+    "switch tabs": "next",
+    "next window": "next",
+    "previous window": "previous",
+}
 REJECTED_BULK_WINDOW_QUERIES: frozenset[str] = frozenset(
     {
         "all",
@@ -215,6 +222,17 @@ def parse_close_command(raw_text: str) -> tuple[str | None, str, str]:
         return None, "", normalized
 
     return words[0], " ".join(words[1:]), normalized
+
+
+def parse_global_window_switch_command(
+    raw_text: str,
+) -> tuple[Literal["next", "previous"] | None, str]:
+    """Match direct global Alt+Tab / Alt+Shift+Tab window-switching phrases."""
+    normalized = normalize_command_text(raw_text)
+    if not normalized:
+        return None, ""
+    direction = GLOBAL_WINDOW_SWITCH_COMMANDS.get(normalized)
+    return direction, normalized
 
 
 def parse_window_command(raw_text: str) -> tuple[WindowAction | None, str | None, str, str]:
@@ -372,6 +390,7 @@ class CommandExecutor:
         file_exists_fn: Callable[[Path], bool] | None = None,
         window_controller: WindowController | None = None,
         virtual_desktop_controller: VirtualDesktopController | None = None,
+        global_window_switcher: Callable[[Literal["next", "previous"]], bool] | None = None,
         intent_router: IntentRouter | None = None,
         enable_ai_intent: bool = False,
     ):
@@ -382,6 +401,9 @@ class CommandExecutor:
         self._window_controller = window_controller or WindowController()
         self._virtual_desktop_controller = (
             virtual_desktop_controller or VirtualDesktopController()
+        )
+        self._global_window_switcher = (
+            global_window_switcher or send_global_window_switch_hotkey
         )
         self._intent_router = intent_router
         self._enable_ai_intent = bool(enable_ai_intent or intent_router is not None)
@@ -506,6 +528,10 @@ class CommandExecutor:
         vd_cmd = parse_virtual_desktop_command(raw_text)
         if vd_cmd is not None:
             return self._execute_virtual_desktop(vd_cmd)
+
+        switch_dir, switch_norm = parse_global_window_switch_command(raw_text)
+        if switch_dir is not None:
+            return self._execute_global_window_switch(switch_dir, switch_norm)
 
         if not self._use_catalog:
             return self._execute_legacy_targets(raw_text)
@@ -745,6 +771,50 @@ class CommandExecutor:
             message=res.message,
             error=res.error,
             action=action,
+        )
+
+    def _execute_global_window_switch(
+        self,
+        direction: Literal["next", "previous"],
+        normalized: str,
+    ) -> CommandResult:
+        """Execute a single global Alt+Tab or Alt+Shift+Tab window switch."""
+        cmd_name = f"global_window_{direction}"
+        try:
+            ok = bool(self._global_window_switcher(direction))
+        except OSError as exc:
+            return CommandResult(
+                matched=True,
+                executed=False,
+                command_name=cmd_name,
+                normalized_text=normalized,
+                message=f"Failed to switch window: {exc}",
+                error=str(exc),
+                launch_method="send_input",
+                action="global_switch",
+            )
+
+        if not ok:
+            return CommandResult(
+                matched=True,
+                executed=False,
+                command_name=cmd_name,
+                normalized_text=normalized,
+                message="Windows blocked the global window switch shortcut.",
+                error="SendInput failed for global window switch",
+                launch_method="send_input",
+                action="global_switch",
+            )
+
+        msg = "Switched to next window." if direction == "next" else "Switched to previous window."
+        return CommandResult(
+            matched=True,
+            executed=True,
+            command_name=cmd_name,
+            normalized_text=normalized,
+            message=msg,
+            launch_method="send_input",
+            action="global_switch",
         )
 
     def _execute_virtual_desktop(self, vd_cmd: VirtualDesktopCommand) -> CommandResult:

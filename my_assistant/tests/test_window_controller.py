@@ -476,6 +476,57 @@ class WindowControllerTests(unittest.TestCase):
         self.assertEqual(err_res.status, "error")
         self.assertIn("Access is denied", err_res.error or "")
 
+    def test_global_window_switch_key_sequences_and_modifier_release_on_error(self):
+        from window_controller import (
+            VK_LSHIFT,
+            VK_MENU,
+            VK_TAB,
+            build_window_switch_key_events,
+            send_global_window_switch_hotkey,
+        )
+
+        self.assertEqual(
+            build_window_switch_key_events("next"),
+            ((VK_MENU, False), (VK_TAB, False), (VK_TAB, True), (VK_MENU, True)),
+        )
+        self.assertEqual(
+            build_window_switch_key_events("previous"),
+            (
+                (VK_MENU, False),
+                (VK_LSHIFT, False),
+                (VK_TAB, False),
+                (VK_TAB, True),
+                (VK_LSHIFT, True),
+                (VK_MENU, True),
+            ),
+        )
+
+        # Normal send succeeds in one call with all key-ups included
+        sent_batches = []
+        self.assertTrue(
+            send_global_window_switch_hotkey(
+                "previous", send_events_fn=lambda evs: sent_batches.append(tuple(evs)) or True
+            )
+        )
+        self.assertEqual(len(sent_batches), 1)
+        self.assertEqual(sent_batches[0][-3:], ((VK_TAB, True), (VK_LSHIFT, True), (VK_MENU, True)))
+
+        # Failure mid-send still triggers explicit modifier key-up cleanup
+        cleanup_batches = []
+
+        def _fail_first(evs):
+            cleanup_batches.append(tuple(evs))
+            if len(cleanup_batches) == 1:
+                return False
+            return True
+
+        self.assertFalse(send_global_window_switch_hotkey("previous", send_events_fn=_fail_first))
+        self.assertEqual(len(cleanup_batches), 2)
+        self.assertEqual(
+            cleanup_batches[1],
+            ((VK_TAB, True), (VK_LSHIFT, True), (VK_MENU, True)),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

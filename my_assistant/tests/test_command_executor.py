@@ -1759,6 +1759,66 @@ class Phase3Step3PipelineIntegrationTests(unittest.TestCase):
             self.assertTrue(r_chrome.executed)
             self.assertEqual(popen_calls[-1], [str(chrome_exe)])
 
+    def test_global_window_switch_commands_bypass_ai_and_preserve_app_switch(self):
+        from intent_router import IntentRouter
+        from ollama_intent_client import OllamaIntentClient
+        from window_controller import WindowInfo
+
+        switch_calls = []
+        win_events = []
+        ai_calls = []
+
+        def _fail_if_ai_called(_req, _timeout):
+            ai_calls.append("called")
+            raise AssertionError("Global window switch must bypass Ollama")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            catalog, paths = _build_mock_catalog(Path(tmp))
+            win_ctrl = WindowController(
+                window_enumerator=lambda: [
+                    WindowInfo(101, 1101, "Google Chrome", "Chrome_WidgetWin_1", str(paths["chrome"]), "chrome.exe"),
+                ],
+                focus_window_fn=lambda hwnd: (win_events.append(("focus", hwnd)) or True, None),
+                foreground_window_fn=lambda: 999,
+                current_pid_fn=lambda: 9999,
+            )
+            executor = CommandExecutor(
+                catalog=catalog,
+                popen_fn=lambda *_a, **_kw: None,
+                file_exists_fn=lambda _p: True,
+                window_controller=win_ctrl,
+                global_window_switcher=lambda direction: switch_calls.append(direction) or True,
+                intent_router=IntentRouter(
+                    client=OllamaIntentClient(opener_fn=_fail_if_ai_called, cooldown_s=0.0),
+                    catalog=catalog,
+                ),
+            )
+
+            for phrase, expected_dir in (
+                ("Switch tab.", "next"),
+                ("Switch tabs.", "next"),
+                ("Next window.", "next"),
+                ("Previous window.", "previous"),
+                ("Tet, please previous window now!", "previous"),
+            ):
+                res = executor.execute(phrase)
+                self.assertTrue(res.matched, phrase)
+                self.assertTrue(res.executed, phrase)
+                self.assertEqual(res.launch_method, "send_input")
+                self.assertEqual(res.action, "global_switch")
+                self.assertEqual(switch_calls[-1], expected_dir)
+
+            self.assertEqual(len(switch_calls), 5)
+            self.assertEqual(ai_calls, [])
+            self.assertEqual(win_events, [])
+
+            # Existing app-specific 'Switch to Chrome' remains unchanged
+            res_app = executor.execute("Switch to Chrome.")
+            self.assertTrue(res_app.executed)
+            self.assertEqual(res_app.action, "switch")
+            self.assertEqual(win_events, [("focus", 101)])
+            self.assertEqual(len(switch_calls), 5)
+
 
 if __name__ == "__main__":
     unittest.main()
