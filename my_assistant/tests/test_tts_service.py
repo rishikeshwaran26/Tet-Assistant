@@ -14,9 +14,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app_discovery import AppCatalog, CatalogEntry, DiscoveryStats
 from audio_capture import AudioCapture, CHUNK_SIZE, SAMPLE_RATE
-from command_executor import CommandExecutor
+from command_executor import CommandExecutor, format_spoken_feedback
 from intent_router import IntentRouter
-from ollama_intent_client import OllamaIntentClient
+from ollama_intent_client import DEFAULT_OLLAMA_TIMEOUT_S, OllamaIntentClient
 from tet import TetAssistant
 from tts_service import (
     DEFAULT_TTS_VOICE,
@@ -553,6 +553,307 @@ class ConversationMemoryAndFeedbackTests(unittest.TestCase):
         assistant.stop()
         self.assertFalse(fake_tts.is_available())
         self.assertEqual(executor._intent_router.get_conversation_history(), ())
+
+
+class ConversationRoutingAndRecoveryTests(unittest.TestCase):
+    """Tests for Phase 3 Step 4 conversation routing, error preservation, cooldown recovery, and UI lifecycle."""
+
+    @staticmethod
+    def _build_catalog() -> AppCatalog:
+        chrome = CatalogEntry(
+            app_id="chrome",
+            display_name="Google Chrome",
+            aliases=("chrome",),
+            launch_method="executable",
+            executable_path=Path(r"C:\Apps\chrome.exe"),
+            shortcut_path=None,
+            aumid=None,
+            source="core_builtin",
+            sources_seen=("core_builtin",),
+        )
+        return AppCatalog(
+            entries=(chrome,),
+            alias_index={"chrome": (chrome,)},
+            rejected_entries=(),
+            stats=DiscoveryStats(
+                by_source={"core_builtin": 1},
+                total_raw_candidates=1,
+                total_catalog_entries=1,
+                duplicates_merged=0,
+                rejected_count=0,
+                ambiguous_alias_count=0,
+                elapsed_ms=1.0,
+            ),
+        )
+
+    @staticmethod
+    def _make_fake_ui_and_hotkey():
+        class _FakeUI:
+            def __init__(self):
+                self.states = []
+                self.levels = []
+                self.response_levels = []
+                self.quit_requested = type(
+                    "_Sig", (), {"connect": lambda _s, _cb: None}
+                )()
+
+            def set_state(self, state):
+                self.states.append(state)
+
+            def set_audio_level(self, level):
+                self.levels.append(level)
+
+            def set_response_level(self, level):
+                self.response_levels.append(level)
+
+            def set_hotkey_progress(self, _p):
+                pass
+
+        class _FakeHotkeyMonitor:
+            def __init__(self):
+                sig = type("_Sig", (), {"connect": lambda _s, _cb: None})()
+                self.holding_changed = sig
+                self.hold_progress = sig
+                self.activated = sig
+
+            def set_enabled(self, _e):
+                pass
+
+            def start(self):
+                pass
+
+            def stop(self):
+                pass
+
+        return _FakeUI(), _FakeHotkeyMonitor()
+
+    @staticmethod
+    def _make_json_response(payload: dict):
+        class _FakeResp:
+            def __init__(self, data: dict):
+                self._raw = json.dumps({"message": {"content": json.dumps(data)}}).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        return _FakeResp(payload)
+
+    def test_timeout_default_and_configurable(self):
+        self.assertEqual(DEFAULT_OLLAMA_TIMEOUT_S, 25.0)
+        seen_timeouts = []
+
+        def opener(_req, timeout):
+            seen_timeouts.append(timeout)
+            return self._make_json_response(
+                {
+                    "intent": "GENERAL_CONVERSATION",
+                    "target": None,
+                    "desktop_number": None,
+                    "confidence": 0.95,
+                    "needs_clarification": False,
+                    "reply": "I'm Tet.",
+                }
+            )
+
+        client_default = OllamaIntentClient(opener_fn=opener)
+        client_default.classify_intent("Who are you?", system_prompt="sys")
+        client_custom = OllamaIntentClient(timeout_s=12.5, opener_fn=opener)
+        client_custom.classify_intent("Who are you?", system_prompt="sys", timeout_s=7.0)
+        self.assertEqual(seen_timeouts, [25.0, 7.0])
+
+    def test_ollama_timeout_unavailable_error_preservation_and_spoken_feedback(self):
+        import urllib.error
+
+        catalog = self._build_catalog()
+
+        # 1. Timeout -> preserved error + friendly spoken feedback (no raw exception)
+        def timeout_opener(_req, _timeout):
+            raise TimeoutError("timed out after 25.0s")
+
+        executor_timeout = CommandExecutor(
+            catalog=catalog,
+            popen_fn=lambda *_a, **_kw: None,
+            file_exists_fn=lambda _p: True,
+            intent_router=IntentRouter(
+                client=OllamaIntentClient(opener_fn=timeout_opener, cooldown_s=0.0),
+                catalog=catalog,
+            ),
+        )
+        res_timeout = executor_timeout.execute("Who are you?")
+        self.assertFalse(res_timeout.matched)
+        self.assertEqual(res_timeout.intent_source, "fallback")
+        self.assertIn("timed out", (res_timeout.error or "").lower())
+        self.assertNotIn("Unknown or unsupported", res_timeout.message)
+        spoken_timeout = format_spoken_feedback(res_timeout)
+        self.assertEqual(spoken_timeout, "My local AI is taking too long. Please try again.")
+
+        # 2. Unavailable -> preserved error + friendly spoken feedback + deterministic commands still work
+        popen_calls = []
+
+        def unavailable_opener(_req, _timeout):
+            raise urllib.error.URLError(ConnectionRefusedError("WinError 10061"))
+
+        executor_unavail = CommandExecutor(
+            catalog=catalog,
+            popen_fn=lambda args, **kw: popen_calls.append(args),
+            file_exists_fn=lambda _p: True,
+            intent_router=IntentRouter(
+                client=OllamaIntentClient(opener_fn=unavailable_opener, cooldown_s=15.0),
+                catalog=catalog,
+            ),
+        )
+        res_unavail = executor_unavail.execute("Who are you?")
+        self.assertFalse(res_unavail.matched)
+        self.assertEqual(res_unavail.intent_source, "fallback")
+        self.assertIn("unavailable", (res_unavail.error or "").lower())
+        spoken_unavail = format_spoken_feedback(res_unavail)
+        self.assertEqual(spoken_unavail, "My local AI is currently unavailable. Please try again.")
+        self.assertNotIn("10061", spoken_unavail)
+
+        # Deterministic command bypasses Ollama and still launches Chrome
+        det_res = executor_unavail.execute("Open Chrome.")
+        self.assertTrue(det_res.matched)
+        self.assertTrue(det_res.executed)
+        self.assertEqual(len(popen_calls), 1)
+
+    def test_circuit_breaker_cooldown_and_recovery(self):
+        catalog = self._build_catalog()
+        calls = {"n": 0}
+
+        def flaky_opener(_req, _timeout):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise TimeoutError("simulated timeout")
+            return self._make_json_response(
+                {
+                    "intent": "GENERAL_CONVERSATION",
+                    "target": None,
+                    "desktop_number": None,
+                    "confidence": 0.96,
+                    "needs_clarification": False,
+                    "reply": "I am Tet, back online.",
+                }
+            )
+
+        client = OllamaIntentClient(opener_fn=flaky_opener, cooldown_s=0.08)
+        executor = CommandExecutor(
+            catalog=catalog,
+            popen_fn=lambda *_a, **_kw: None,
+            file_exists_fn=lambda _p: True,
+            intent_router=IntentRouter(client=client, catalog=catalog),
+        )
+
+        # First call times out and trips cooldown
+        r1 = executor.execute("Who are you?")
+        self.assertFalse(r1.matched)
+        self.assertIn("timed out", (r1.error or "").lower())
+
+        # Immediate second call hits cooldown without invoking opener
+        r2 = executor.execute("Who are you?")
+        self.assertFalse(r2.matched)
+        self.assertIn("cooldown", (r2.error or "").lower())
+        self.assertEqual(calls["n"], 1)
+        self.assertEqual(
+            format_spoken_feedback(r2),
+            "My local AI is cooling down after an error. Please try again in a moment.",
+        )
+
+        # After cooldown expires, Tet retries and succeeds
+        time.sleep(0.12)
+        r3 = executor.execute("Who are you?")
+        self.assertTrue(r3.matched)
+        self.assertEqual(r3.command_name, "general_conversation")
+        self.assertEqual(r3.message, "I am Tet, back online.")
+        self.assertEqual(calls["n"], 2)
+
+    def test_ui_state_transitions_for_tts_failure_and_empty_response(self):
+        catalog = self._build_catalog()
+        fake_ui, fake_hotkey = self._make_fake_ui_and_hotkey()
+
+        class _FailingTTS:
+            def __init__(self, should_fail: bool = True):
+                self.should_fail = should_fail
+                self.calls = []
+
+            def initialize(self) -> bool:
+                return True
+
+            def is_available(self) -> bool:
+                return True
+
+            def speak(self, text: str, *, on_start=None, on_level=None, blocking: bool = False, **_kw) -> bool:
+                self.calls.append(text)
+                if self.should_fail:
+                    return False
+                if on_start is not None:
+                    on_start()
+                if on_level is not None:
+                    on_level(0.5)
+                    on_level(0.0)
+                return True
+
+            def interrupt(self) -> None:
+                pass
+
+            def shutdown(self) -> None:
+                pass
+
+        def ok_opener(_req, _timeout):
+            return self._make_json_response(
+                {
+                    "intent": "GENERAL_CONVERSATION",
+                    "target": None,
+                    "desktop_number": None,
+                    "confidence": 0.95,
+                    "needs_clarification": False,
+                    "reply": "Hello there!",
+                }
+            )
+
+        tts = _FailingTTS(should_fail=True)
+        executor = CommandExecutor(
+            catalog=catalog,
+            popen_fn=lambda *_a, **_kw: None,
+            file_exists_fn=lambda _p: True,
+            intent_router=IntentRouter(
+                client=OllamaIntentClient(opener_fn=ok_opener, cooldown_s=0.0),
+                catalog=catalog,
+            ),
+        )
+        assistant = TetAssistant(
+            ui=fake_ui,
+            hotkey_monitor=fake_hotkey,
+            command_executor=executor,
+            tts_service=tts,
+        )
+        assistant.transcribe_audio = lambda _a, initial_prompt=None: "Who are you?"
+
+        # 1. TTS failure -> THINKING -> IDLE (no RESPONDING, no COMPLETED)
+        assistant._set_state("LISTENING")
+        fake_ui.states.clear()
+        assistant.process_segment(SpeechSegment(1, np.zeros(1600, dtype=np.float32), 4, 0.1, 0.1))
+        self.assertEqual(fake_ui.states, ["THINKING", "IDLE"])
+        self.assertNotIn("RESPONDING", fake_ui.states)
+        self.assertNotIn("COMPLETED", fake_ui.states)
+
+        # 2. Empty response -> _speak_response returns False without RESPONDING
+        fake_ui.states.clear()
+        self.assertFalse(assistant._speak_response("   "))
+        self.assertEqual(fake_ui.states, [])
+
+        # 3. TTS succeeds -> THINKING -> RESPONDING -> COMPLETED
+        tts.should_fail = False
+        assistant._set_state("LISTENING")
+        fake_ui.states.clear()
+        assistant.process_segment(SpeechSegment(2, np.zeros(1600, dtype=np.float32), 4, 0.1, 0.1))
+        self.assertEqual(fake_ui.states, ["THINKING", "RESPONDING", "COMPLETED"])
+        assistant.stop()
 
 
 if __name__ == "__main__":

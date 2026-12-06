@@ -960,7 +960,11 @@ class CommandExecutor:
                     executed=False,
                     command_name=None,
                     normalized_text=normalized,
-                    message=f"Unknown or unsupported command: {raw_text.strip()!r}",
+                    message=(
+                        decision.message
+                        or f"Unknown or unsupported command: {raw_text.strip()!r}"
+                    ),
+                    error=decision.error,
                     intent_source=decision.source,
                 )
             return CommandResult(
@@ -1141,6 +1145,15 @@ def format_spoken_feedback(result: CommandResult) -> str:
     if not result or not result.message:
         return ""
     if not result.matched:
+        if result.intent_source == "fallback" and result.error:
+            err_lower = result.error.lower()
+            if "cooldown" in err_lower:
+                return "My local AI is cooling down after an error. Please try again in a moment."
+            if "timed out" in err_lower or "timeout" in err_lower:
+                return "My local AI is taking too long. Please try again."
+            if "blocked dangerous" in err_lower or "empty utterance" in err_lower:
+                return "Sorry, I can't run that request."
+            return "My local AI is currently unavailable. Please try again."
         return "Sorry, I didn't understand that command."
     cleaned = _BRACKETED_PATH_RE.sub("", result.message).strip()
     if result.requires_confirmation:

@@ -18,7 +18,7 @@ from intent_schemas import (
 
 DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
 DEFAULT_OLLAMA_MODEL = "qwen3.5:4b"
-DEFAULT_OLLAMA_TIMEOUT_S = 10.0
+DEFAULT_OLLAMA_TIMEOUT_S = 25.0
 DEFAULT_NUM_CTX = 2048
 DEFAULT_NUM_PREDICT = 160
 DEFAULT_KEEP_ALIVE = "10m"
@@ -294,6 +294,7 @@ class OllamaIntentClient:
                 latency_ms=latency_ms,
             )
 
+        self._cooldown_until = 0.0
         return OllamaClientResult(
             ok=True,
             prediction=prediction,
