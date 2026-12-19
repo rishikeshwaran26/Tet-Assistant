@@ -13,8 +13,13 @@ __pycache__/
 *.pt
 *.pth
 *.onnx
+*.onnx.json
 *.safetensors
+*.tar.bz2
 .cache/
+my_assistant/models/
+models/
+espeak-ng-data/
 
 # Secrets, credentials, and environment files
 .env

@@ -63,7 +63,7 @@ Tet is a Windows desktop voice assistant prototype built with Python, PySide6, F
   - **Local AI Fallback (`IntentRouter` + `OllamaIntentClient`):** Unmatched natural-language requests (e.g., `"I want to practise Python. Open my coding environment."`, `"Bring Notepad to the front."`, `"Make Chrome disappear for a while."`, `"I need Chrome full screen."`, `"Show me my desktops."`, `"Move to my second desktop."`) are classified via local `http://127.0.0.1:11434/api/chat` (`qwen3.5:4b`, `temperature=0.0`, `think=False`, `num_ctx=2048`, `keep_alive="10m"`), validated deterministically, and routed exclusively through existing `AppCatalog`, `WindowController`, and `VirtualDesktopController` APIs.
   - **Safety & Confirmation Flow:** `OllamaIntentClient` enforces single-flight non-overlapping requests (`25.0 s` configurable default timeout) and a `15 s` offline/timeout cooldown without blocking microphone capture (`AudioCapture` / `SpeechSegmenter`), recovering automatically once cooldown expires. `CommandExecutor._execute_ai_intent()` preserves fallback error details rather than masking them as unsupported commands, while `format_spoken_feedback()` speaks concise user-friendly messages (e.g., `"My local AI is taking too long. Please try again."`) without leaking raw exceptions. AI-inferred `CLOSE_APPLICATION` (e.g., `"I don't need Firefox anymore. Close it."`) requires explicit `"Yes"`/`"No"` confirmation in `TetAssistant` before calling `WM_CLOSE`; `GENERAL_CONVERSATION` returns a conversational reply and speaks it aloud via `TTSService`; `UNKNOWN`, low-confidence (`< 0.70`), ambiguous, bulk, shell, and protected OS targets are refused cleanly.
 - **Phase 3 Step 4 — Voice Response & Conversational Intelligence:**
-  - **Local Text-to-Speech (`tts_service.py`):** Synthesizes responses offline via Windows `System.Speech` (PowerShell reading UTF-8 text from `stdin` into a temporary WAV, then streaming 16-bit PCM chunks through `sounddevice.OutputStream`) using `Microsoft Zira Desktop` by default (`Microsoft David Desktop` configurable). Emits real-time RMS `response_level` values for the UI waveform, supports immediate interruption (`interrupt_speech()`, both `0.4 s` and `5.0 s` Left Ctrl hold, `OutputStream.abort()` on cancel vs `stop()` on completion, plus pre-playback hold/interrupt race protection), and enforces single-active-playback + temporary WAV cleanup.
+  - **Local Text-to-Speech (`tts_service.py` & `voice_audition.py`):** Synthesizes responses offline via Windows `System.Speech` (PowerShell reading UTF-8 text from `stdin` into a temporary WAV, then streaming 16-bit PCM chunks through `sounddevice.OutputStream`) using **`Microsoft Zira Desktop` as Tet's unchanged default voice** (`Microsoft David Desktop` configurable). Also integrates `SherpaKokoroBackend` (`sherpa-onnx` + quantized CPU `kokoro-int8-multi-lang-v1_0`) sharing the exact same interruptible `sounddevice` playback pipeline, Left Ctrl interruption/abort, and mic feedback gating, paired with the standalone PySide6 audition window (`voice_audition.py`) featuring **10 Female (`Female Voice 01–10`) + 10 Male (`Male Voice 01–10`)** offline English voices speaking the exact same two daily comparison sentences cleanly with non-overlapping Play/Stop controls.
   - **Feedback Gating & Memory:** `SpeechSegmenter.set_muted()` + `AudioCapture.clear_preroll()` mute microphone wake/command segmentation during TTS playback without restarting the physical input stream. `IntentRouter` retains a bounded `3`-turn session-only in-memory conversation history for `GENERAL_CONVERSATION` follow-ups.
   - **UI `RESPONDING` Lifecycle:** `TetAssistant` emits `RESPONDING` only when `TTSService` actually begins playback (`response_level` drives the waveform), transitioning to `COMPLETED` only on completed playback or executed actions and returning cleanly to `IDLE` when speech is empty or TTS fails.
 - **Ollama Startup Requirements (Automated):**
@@ -77,8 +77,8 @@ Tet is a Windows desktop voice assistant prototype built with Python, PySide6, F
   - On **NO**, Tet responds `"No problem! We'll try next time."` and opens no websites.
 - **Multi-Installation Disambiguation (`my_assistant/app_discovery.py`, `my_assistant/intent_router.py`):** Same-executable duplicates merge cleanly, while genuinely separate installations sharing a display name (such as per-user and system-wide `Visual Studio Code` installs) stay safely separate, display distinct `(User install)` / `(System install)` + path labels on ambiguity, and support explicit scoped aliases (e.g. `"Visual Studio Code user install"`, `"VS Code system"`).
 - **Verification & Current Limitations:**
-  - **Automated & Live Ollama Tests:** Verified **`88/88`** tests passing (`0` failed, `0` skipped with local Ollama running), including **`8/8`** `tests/test_daily_routine.py` tests (YES/NO/ambiguous recognition with and without Ollama, crash-safe once-per-day persistence across YES/NO/next-day restarts, missing Chrome profile & missing website config handling, `ollama serve` startup/reuse/timeout/missing-model handling, TTS unavailability, and deterministic command preservation), **`13/13`** `tests/test_tts_service.py` tests, VS Code User/System disambiguation tests, standalone `"Tet"` / `"Hey Tet"` / `"Hello Tet"` wake-word tests, mocked `Phase3Step3PipelineIntegrationTests`, `IntentRecognitionUnitTests`, and live `qwen3.5:4b` integration tests, plus `9/9 (100.0%)` 17-WAV baseline command accuracy (`5/6` wake phrases, `0` noise false triggers). Measured `qwen3.5:4b` (`3.1 GB`, `100% GPU`, `num_ctx=2048`) alongside Faster-Whisper `tiny.en` on the RTX 5050 Laptop GPU (`6032 MiB / 8151 MiB` VRAM used, `~5.87 s` initial reload latency, `~1.45 s` subsequent average).
-  - *Limitations:* Live end-to-end physical laptop verification of the daily startup voice prompt, real Chrome profile tab opening, Windows SAPI voice interruption, standalone `"Tet"` wake activation, and multi-install Visual Studio Code disambiguation awaits manual user testing.
+  - **Automated & Live Ollama Tests:** Verified **`95/95`** tests passing (`0` failed, `0` skipped), including **`6/6`** `tests/test_voice_audition.py` tests (20-voice speaker ID verification, real CPU synthesis across all 20 Kokoro INT8 English voices, PySide6 audition UI Play/Stop/switching without UI freeze or overlapping playback, Zira default preservation, and missing-model failure handling), **`9/9`** `tests/test_daily_routine.py` tests, **`13/13`** `tests/test_tts_service.py` tests, VS Code User/System disambiguation tests, standalone `"Tet"` / `"Hey Tet"` / `"Hello Tet"` wake-word tests, mocked `Phase3Step3PipelineIntegrationTests`, `IntentRecognitionUnitTests`, and live `qwen3.5:4b` integration tests, plus `9/9 (100.0%)` 17-WAV baseline command accuracy (`5/6` wake phrases, `0` noise false triggers). Measured `qwen3.5:4b` (`3.1 GB`, `100% GPU`, `num_ctx=2048`) alongside Faster-Whisper `tiny.en` on the RTX 5050 Laptop GPU (`6032 MiB / 8151 MiB` VRAM used, `~5.87 s` initial reload latency, `~1.45 s` subsequent average).
+  - *Limitations:* Physical speaker listening/audition of all 20 Kokoro voices in `voice_audition.py` (to pick Tet's permanent voice), plus live end-to-end physical laptop verification of the daily startup voice prompt, real Chrome profile tab opening, Windows SAPI voice interruption, standalone `"Tet"` wake activation, and multi-install Visual Studio Code disambiguation awaits manual user testing.
 
 ### Tet UI v3.0 (Step 1 + Visual Correction) — Borderless Holographic Shell & Global Window Switching
 - **Implemented (`my_assistant/ui/tet_ui.py`, `my_assistant/tet.py`):**
@@ -107,7 +107,8 @@ my_assistant/
 ├── intent_schemas.py             # Phase 3 structured intent types & JSON schema validator
 ├── ollama_intent_client.py       # Phase 3 local-only Ollama HTTP JSON client
 ├── intent_router.py              # Phase 3 safety-gated natural-language intent router
-├── tts_service.py                # Phase 3 Step 4 Windows System.Speech + sounddevice TTS service
+├── tts_service.py                # Dual-backend TTS (Windows SAPI default + Sherpa-ONNX Kokoro INT8)
+├── voice_audition.py             # Standalone PySide6 20-voice offline CPU audition window
 ├── daily_routine.py              # Startup greeting, once-per-day persistence, Chrome tabs & Ollama autostart
 ├── record_baseline_samples.py    # Interactive 17-sample baseline WAV recorder
 ├── benchmark_baseline.py         # Offline segmenter + Whisper accuracy benchmark
@@ -123,6 +124,7 @@ my_assistant/
 │   ├── test_tet_ui_v3.py
 │   ├── test_tts_service.py
 │   ├── test_virtual_desktop_controller.py
+│   ├── test_voice_audition.py
 │   └── test_window_controller.py
 ├── wifi/                   # Campus Wi-Fi & Sophos auto-login utilities
 ├── startup_greeting.ps1    # Windows startup greeting script
@@ -147,6 +149,16 @@ cd "C:\Projects\Ai Agent\my_assistant"
 ```
 
 Right-click the glowing orb icon in the Windows system tray and choose **Quit** to shut down cleanly.
+
+### Auditioning Offline Voices (20 Kokoro INT8 Voices)
+
+```powershell
+cd "C:\Projects\Ai Agent\my_assistant"
+.\.venv\Scripts\python.exe voice_audition.py
+```
+
+- Uses `models/kokoro-int8-multi-lang-v1_0/` locally on CPU (`10` female + `10` male voices).
+- Plays one voice at a time (`Stop` cancels cleanly; Tet's default voice remains `Microsoft Zira Desktop`).
 
 ## Running Automated Unit Tests
 
