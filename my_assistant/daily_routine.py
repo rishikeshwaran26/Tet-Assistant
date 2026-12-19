@@ -531,28 +531,25 @@ def resolve_chrome_executable(
     file_exists_fn: Callable[[Path], bool] | None = None,
 ) -> Path | None:
     """Resolve verified Google Chrome executable via existing AppCatalog or standard Windows install paths."""
-    exists_fn = file_exists_fn or Path.exists
+    candidates: list[Path] = []
     if catalog is not None:
         for entry in catalog.alias_index.get(normalize_alias("google chrome"), ()):
             if entry.launch_method == "executable" and entry.executable_path is not None:
-                ok, validated, _code, _msg = validate_exe_path(
-                    entry.executable_path,
-                    file_exists_fn=exists_fn,
-                )
-                if ok and validated is not None:
-                    return validated
+                candidates.append(entry.executable_path)
 
     local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
-    candidates = [
-        Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
-        Path(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
-    ]
+    candidates.extend(
+        [
+            Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            Path(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+        ]
+    )
     if local_app_data:
         candidates.append(Path(local_app_data) / "Google" / "Chrome" / "Application" / "chrome.exe")
 
     for cand in candidates:
-        ok, validated, _code, _msg = validate_exe_path(cand, file_exists_fn=exists_fn)
-        if ok and validated is not None:
+        validated, _err = validate_exe_path(str(cand), file_exists_fn=file_exists_fn)
+        if validated is not None:
             return validated
     return None
 

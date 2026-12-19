@@ -525,16 +525,25 @@ def _split_windows_args(raw_args: str) -> list[str]:
 
 
 def validate_exe_path(
-    raw_target: str,
+    raw_target: str | os.PathLike[str] | None,
     *,
     allow_squirrel_updater: bool = False,
     file_exists_fn: Callable[[Path], bool] | None = None,
 ) -> tuple[Path | None, str | None]:
     """Expand env vars and validate an executable candidate path without touching WindowsApps."""
-    if not raw_target or not raw_target.strip():
+    if isinstance(raw_target, os.PathLike):
+        raw_str = str(os.fspath(raw_target))
+    elif isinstance(raw_target, str):
+        raw_str = raw_target
+    elif raw_target is None:
+        return None, "empty_target"
+    else:
+        return None, "invalid_target_type"
+
+    if not raw_str or not raw_str.strip():
         return None, "empty_target"
 
-    cleaned = raw_target.strip()
+    cleaned = raw_str.strip()
     if URL_SCHEME_RE.match(cleaned) or "://" in cleaned:
         return None, "url_scheme_target"
     if SHELL_META_ARG_RE.search(cleaned):

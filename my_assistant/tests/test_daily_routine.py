@@ -11,7 +11,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from app_discovery import AppCatalog, CatalogEntry, DiscoveryStats
+from app_discovery import AppCatalog, CatalogEntry, DiscoveryStats, validate_exe_path
 from command_executor import CommandExecutor
 from daily_routine import (
     ACCEPTED_TEXT,
@@ -27,6 +27,7 @@ from daily_routine import (
     PARTIAL_LAUNCH_ERROR_TEXT,
     interpret_daily_routine_response,
     load_daily_tasks,
+    resolve_chrome_executable,
 )
 from intent_router import IntentRouter
 from ollama_intent_client import OllamaIntentClient
@@ -336,6 +337,37 @@ class DailyRoutineUnitTests(unittest.TestCase):
             tasks, cfg_err = load_daily_tasks(bad_cfg)
             self.assertEqual(tasks, ())
             self.assertIn("missing or invalid", (cfg_err or "").lower())
+
+    def test_validate_exe_path_and_resolve_chrome_accept_str_and_path(self):
+        chrome_str = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+        chrome_path = Path(chrome_str)
+
+        p_from_str, err_str = validate_exe_path(chrome_str, file_exists_fn=lambda p: p == chrome_path)
+        p_from_path, err_path = validate_exe_path(chrome_path, file_exists_fn=lambda p: p == chrome_path)
+        self.assertEqual(p_from_str, chrome_path)
+        self.assertIsNone(err_str)
+        self.assertEqual(p_from_path, chrome_path)
+        self.assertIsNone(err_path)
+
+        # Security/validation rejections still apply to Path inputs as well as str
+        bad_cmd, bad_err = validate_exe_path(Path(r"C:\Windows\System32\cmd.exe"), file_exists_fn=lambda _p: True)
+        self.assertIsNone(bad_cmd)
+        self.assertIn("blocked_shell_interpreter", bad_err or "")
+        bad_txt, bad_txt_err = validate_exe_path(Path(r"C:\Apps\readme.txt"), file_exists_fn=lambda _p: True)
+        self.assertIsNone(bad_txt)
+        self.assertIn("non_executable_extension", bad_txt_err or "")
+
+        # resolve_chrome_executable works both via AppCatalog (Path) and fallback standard path
+        resolved_cat = resolve_chrome_executable(
+            catalog=_make_catalog(chrome_path),
+            file_exists_fn=lambda p: p == chrome_path,
+        )
+        self.assertEqual(resolved_cat, chrome_path)
+        resolved_fallback = resolve_chrome_executable(
+            catalog=None,
+            file_exists_fn=lambda p: p == chrome_path,
+        )
+        self.assertEqual(resolved_fallback, chrome_path)
 
 
 class OllamaStartupManagerTests(unittest.TestCase):
