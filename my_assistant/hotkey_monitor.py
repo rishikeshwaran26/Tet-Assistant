@@ -60,6 +60,18 @@ class LeftCtrlMonitor(QObject):
     def is_latched(self) -> bool:
         return self._latched
 
+    @property
+    def is_holding(self) -> bool:
+        """Return True if Left Ctrl is currently held while monitoring is enabled."""
+        if not self._enabled:
+            return False
+        return bool(
+            self._showing_holding
+            or self._latched
+            or self._press_started_at is not None
+            or self._key_state_fn()
+        )
+
     def set_enabled(self, enabled: bool):
         """Enable or disable activation tracking (e.g. disabled while model loads)."""
         self._enabled = enabled

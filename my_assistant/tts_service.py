@@ -145,6 +145,7 @@ class TTSService:
         self._interrupt_event = threading.Event()
         self._shutdown_event = threading.Event()
         self._active_thread: threading.Thread | None = None
+        self._interrupt_epoch = 0
         self._available = False
         self._installed_voices: tuple[str, ...] = ()
         self.last_error: str | None = None
@@ -287,12 +288,22 @@ class TTSService:
                             rms = float(np.sqrt(np.mean(chunk * chunk)))
                             on_level(min(1.0, rms * self.level_gain))
 
+                    if interrupted:
+                        if hasattr(stream, "abort"):
+                            stream.abort()
+                    else:
+                        if hasattr(stream, "stop"):
+                            stream.stop()
+
                 clean_completed = not interrupted
                 result_holder["ok"] = clean_completed
         except Exception as exc:
             self.last_error = f"TTS playback error: {exc}"
             clean_completed = False
         finally:
+            if not self._shutdown_event.is_set() and self._interrupt_event.is_set():
+                with self._lifecycle_lock:
+                    self._interrupt_event.clear()
             if tmp_wav is not None:
                 try:
                     tmp_wav.unlink(missing_ok=True)
@@ -320,12 +331,25 @@ class TTSService:
         if not spoken_text:
             return False
 
+        with self._lifecycle_lock:
+            prior_thread = self._active_thread
+            pending_pre_interrupt = self._interrupt_event.is_set() and (
+                prior_thread is None or not prior_thread.is_alive()
+            )
+            if pending_pre_interrupt:
+                self._interrupt_event.clear()
+
+        if pending_pre_interrupt or self._shutdown_event.is_set():
+            return False
+
         # Cancel any prior in-flight playback cleanly so sessions never overlap.
-        self.interrupt(wait_timeout=1.5)
+        if prior_thread is not None and prior_thread.is_alive():
+            self.interrupt(wait_timeout=1.5)
+            with self._lifecycle_lock:
+                self._interrupt_event.clear()
         if self._shutdown_event.is_set():
             return False
 
-        self._interrupt_event.clear()
         result_holder = {"ok": False}
 
         if blocking:
@@ -355,10 +379,17 @@ class TTSService:
         worker.start()
         return True
 
+    def clear_pending_interrupt(self) -> None:
+        """Clear a stale pre-playback interrupt when no playback thread is active."""
+        with self._lifecycle_lock:
+            if self._active_thread is None or not self._active_thread.is_alive():
+                self._interrupt_event.clear()
+
     def interrupt(self, wait_timeout: float = 1.5) -> None:
         """Immediately stop active playback and join the active playback thread."""
-        self._interrupt_event.set()
         with self._lifecycle_lock:
+            self._interrupt_epoch += 1
+            self._interrupt_event.set()
             thread = self._active_thread
         if thread is not None and thread.is_alive() and threading.current_thread() is not thread:
             thread.join(timeout=wait_timeout)

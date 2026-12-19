@@ -43,11 +43,19 @@ class _FakeOutputStream:
         self.write_delay_s = write_delay_s
         self.written_chunks = written_chunks if written_chunks is not None else []
         self.closed = False
+        self.aborted = False
+        self.stopped = False
 
     def write(self, data: np.ndarray) -> None:
         if self.write_delay_s > 0:
             time.sleep(self.write_delay_s)
         self.written_chunks.append(np.asarray(data).copy())
+
+    def abort(self) -> None:
+        self.aborted = True
+
+    def stop(self) -> None:
+        self.stopped = True
 
     def __enter__(self):
         return self
@@ -609,6 +617,9 @@ class ConversationRoutingAndRecoveryTests(unittest.TestCase):
             def set_hotkey_progress(self, _p):
                 pass
 
+            def set_activation_progress(self, _p):
+                pass
+
         class _FakeHotkeyMonitor:
             def __init__(self):
                 sig = type("_Sig", (), {"connect": lambda _s, _cb: None})()
@@ -853,6 +864,177 @@ class ConversationRoutingAndRecoveryTests(unittest.TestCase):
         fake_ui.states.clear()
         assistant.process_segment(SpeechSegment(2, np.zeros(1600, dtype=np.float32), 4, 0.1, 0.1))
         self.assertEqual(fake_ui.states, ["THINKING", "RESPONDING", "COMPLETED"])
+        assistant.stop()
+
+
+class LeftCtrlInterruptionTests(unittest.TestCase):
+    """Tests for Left Ctrl speech interruption, pre-playback race prevention, and stream abort."""
+
+    def test_stream_abort_on_interrupt_vs_stop_on_normal_completion(self):
+        samples = np.ones(22050 * 2, dtype=np.float32) * 0.2
+        streams: list[_FakeOutputStream] = []
+
+        def _runner(cmd, **kw):
+            if "input" not in kw:
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=f"VOICES:{DEFAULT_TTS_VOICE}\n", stderr=""
+                )
+            import base64
+            ps_src = base64.b64decode(cmd[-1]).decode("utf-16le")
+            wav_path = None
+            for line in ps_src.splitlines():
+                if "SetOutputToWaveFile(" in line:
+                    wav_path = Path(line.split("SetOutputToWaveFile('", 1)[1].rsplit("'", 1)[0])
+                    break
+            assert wav_path is not None
+            _write_test_wav(wav_path, samples, sr=22050, channels=1)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        def _stream_factory(**_kw):
+            st = _FakeOutputStream(write_delay_s=0.025)
+            streams.append(st)
+            return st
+
+        svc = TTSService(runner_fn=_runner, stream_factory=_stream_factory)
+        self.assertTrue(svc.initialize())
+
+        # 1. Normal completion calls stop() and not abort()
+        self.assertTrue(svc.speak("Short normal speech.", blocking=True))
+        self.assertTrue(streams[-1].stopped)
+        self.assertFalse(streams[-1].aborted)
+        self.assertTrue(streams[-1].closed)
+
+        # 2. Pre-playback interrupt() is not cleared and skips speak()
+        svc.interrupt()
+        self.assertFalse(svc.speak("Skipped due to pre-interrupt.", blocking=True))
+        self.assertEqual(len(streams), 1)
+
+        # 3. Interrupted active playback calls abort() and not stop(), then next speak() works
+        started = threading.Event()
+        self.assertTrue(
+            svc.speak("Interrupted active speech.", on_start=started.set, blocking=False)
+        )
+        self.assertTrue(started.wait(timeout=2.0))
+        svc.interrupt()
+        self.assertTrue(streams[-1].aborted)
+        self.assertFalse(streams[-1].stopped)
+        self.assertTrue(streams[-1].closed)
+
+        # Next normal playback after interruption succeeds cleanly
+        self.assertTrue(svc.speak("Recovered normal speech.", blocking=True))
+        self.assertTrue(streams[-1].stopped)
+        self.assertFalse(streams[-1].aborted)
+        svc.shutdown()
+
+    def test_left_ctrl_interrupts_active_playback_without_entering_listening(self):
+        from hotkey_monitor import LeftCtrlMonitor
+
+        fake_ui, _ = ConversationRoutingAndRecoveryTests._make_fake_ui_and_hotkey()
+        pressed = {"v": False}
+        now = {"t": 0.0}
+        mon = LeftCtrlMonitor(
+            hold_seconds=5.0,
+            grace_seconds=0.4,
+            key_state_fn=lambda: pressed["v"],
+            clock_fn=lambda: now["t"],
+        )
+        mon.set_enabled(True)
+
+        samples = np.ones(22050 * 2, dtype=np.float32) * 0.2
+        streams: list[_FakeOutputStream] = []
+
+        def _runner(cmd, **kw):
+            if "input" not in kw:
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=f"VOICES:{DEFAULT_TTS_VOICE}\n", stderr=""
+                )
+            import base64
+            ps_src = base64.b64decode(cmd[-1]).decode("utf-16le")
+            wav_path = None
+            for line in ps_src.splitlines():
+                if "SetOutputToWaveFile(" in line:
+                    wav_path = Path(line.split("SetOutputToWaveFile('", 1)[1].rsplit("'", 1)[0])
+                    break
+            assert wav_path is not None
+            _write_test_wav(wav_path, samples, sr=22050, channels=1)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        svc = TTSService(
+            runner_fn=_runner,
+            stream_factory=lambda **_kw: streams.append(_FakeOutputStream(write_delay_s=0.02))
+            or streams[-1],
+        )
+        self.assertTrue(svc.initialize())
+
+        assistant = TetAssistant(
+            ui=fake_ui,
+            hotkey_monitor=mon,
+            command_executor=CommandExecutor(
+                catalog=ConversationRoutingAndRecoveryTests._build_catalog(),
+                popen_fn=lambda *_a, **_kw: None,
+                file_exists_fn=lambda _p: True,
+            ),
+            tts_service=svc,
+        )
+        assistant.model = object()
+
+        # 1. Idle 5-second Left Ctrl hold activates LISTENING as before
+        assistant._set_state("IDLE")
+        pressed["v"] = True
+        now["t"] = 1.0
+        mon.poll()
+        now["t"] = 1.5
+        mon.poll()
+        self.assertEqual(assistant.state, "ACTIVATING")
+        now["t"] = 6.1
+        mon.poll()
+        self.assertEqual(assistant.state, "LISTENING")
+        pressed["v"] = False
+        mon.poll()
+
+        # 2. Left Ctrl already held before _speak_response() skips playback
+        assistant._set_state("THINKING")
+        pressed["v"] = True
+        self.assertTrue(mon.is_holding)
+        self.assertFalse(assistant._speak_response("Should not play while held."))
+        self.assertEqual(len(streams), 0)
+        pressed["v"] = False
+        mon.poll()
+
+        # 3. 5-second _on_hotkey_activated() while THINKING/speaking interrupts playback and does NOT enter LISTENING
+        assistant._speech_interrupted_during_turn = False
+        svc.clear_pending_interrupt()
+        started = threading.Event()
+        result_box = {"ok": None}
+
+        def _speak_bg():
+            orig_speak = svc.speak
+
+            def _wrapped(text, **kw):
+                orig_on_start = kw.get("on_start")
+
+                def _both():
+                    if orig_on_start:
+                        orig_on_start()
+                    started.set()
+
+                kw["on_start"] = _both
+                return orig_speak(text, **kw)
+
+            svc.speak = _wrapped
+            result_box["ok"] = assistant._speak_response("Long speaking response.")
+            svc.speak = orig_speak
+
+        t = threading.Thread(target=_speak_bg, daemon=True)
+        t.start()
+        self.assertTrue(started.wait(timeout=2.0))
+        assistant._on_hotkey_activated()
+        t.join(timeout=2.0)
+
+        self.assertFalse(result_box["ok"])
+        self.assertTrue(streams[-1].aborted)
+        self.assertNotEqual(assistant.state, "LISTENING")
+        self.assertFalse(assistant.segmenter.is_muted())
         assistant.stop()
 
 

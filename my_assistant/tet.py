@@ -76,6 +76,7 @@ class TetAssistant:
         self._listening_started_at: float | None = None
         self._last_processed_segment_id = 0
         self._pending_confirmation: PendingIntentAction | None = None
+        self._speech_interrupted_during_turn = False
         self.command_executor = command_executor or CommandExecutor(enable_ai_intent=True)
         self.tts_service = tts_service if tts_service is not None else (TTSService() if enable_tts else None)
 
@@ -147,6 +148,7 @@ class TetAssistant:
             self.signals.state_changed.emit(next_state)
 
     def _on_hotkey_activated(self):
+        self.interrupt_speech()
         with self._state_lock:
             if self.model is None or self.state not in ("IDLE", "ACTIVATING"):
                 return
@@ -229,6 +231,7 @@ class TetAssistant:
 
     def interrupt_speech(self) -> None:
         """Immediately stop active TTS playback and restore microphone gating."""
+        self._speech_interrupted_during_turn = True
         if self.tts_service is not None:
             self.tts_service.interrupt()
         self.signals.response_level.emit(0.0)
@@ -241,6 +244,12 @@ class TetAssistant:
         if not spoken or self.tts_service is None or not self.tts_service.is_available():
             return False
         if self._stop_event.is_set():
+            return False
+        if self._speech_interrupted_during_turn or getattr(
+            self.hotkey_monitor, "is_holding", False
+        ):
+            if getattr(self.hotkey_monitor, "is_holding", False):
+                self.interrupt_speech()
             return False
 
         self.segmenter.set_muted(True)
@@ -304,6 +313,11 @@ class TetAssistant:
             current_state = self.state
 
         if current_state == "LISTENING":
+            self._speech_interrupted_during_turn = False
+            if self.tts_service is not None and hasattr(
+                self.tts_service, "clear_pending_interrupt"
+            ):
+                self.tts_service.clear_pending_interrupt()
             self._set_state("THINKING")
             text = self.transcribe_audio(
                 segment.audio,
