@@ -510,10 +510,19 @@ class TetDailyRoutineIntegrationTests(unittest.TestCase):
             transcripts = iter(["Maybe", "Absolutely", "Open Chrome."])
             assistant.transcribe_audio = lambda _a, initial_prompt=None: next(transcripts)
 
-            # 1. Startup greeting + question runs once
+            # 1. Startup greeting + question runs once in exact order
+            self.assertEqual(
+                GREETING_TEXT,
+                "Hey, Boss! Good to have you back. All set here. What are we working on today?",
+            )
+            self.assertEqual(DAILY_QUESTION_TEXT, "Shall we begin our three daily tasks?")
             self.assertTrue(assistant.run_startup_daily_routine_if_due())
             self.assertFalse(assistant.run_startup_daily_routine_if_due())
             self.assertEqual(fake_tts.spoken[0], f"{GREETING_TEXT} {DAILY_QUESTION_TEXT}")
+            self.assertLess(
+                fake_tts.spoken[0].index(GREETING_TEXT),
+                fake_tts.spoken[0].index(DAILY_QUESTION_TEXT),
+            )
             self.assertEqual(assistant.state, "LISTENING")
 
             # 2. Ambiguous reply -> clarifies without opening any websites and stays LISTENING

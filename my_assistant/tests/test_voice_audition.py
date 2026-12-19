@@ -15,6 +15,9 @@ from tts_service import (
     ALTERNATIVE_TTS_VOICE,
     AUDITION_VOICE_BY_LABEL,
     DEFAULT_KOKORO_MODEL_DIR,
+    DEFAULT_KOKORO_SPEAKER_ID,
+    DEFAULT_KOKORO_SPEAKER_NAME,
+    DEFAULT_KOKORO_VOICE_LABEL,
     DEFAULT_TTS_BACKEND,
     DEFAULT_TTS_VOICE,
     KOKORO_AUDITION_VOICES,
@@ -97,18 +100,29 @@ class _FakeKokoroEngine:
 class KokoroAuditionUnitTests(unittest.TestCase):
     """Offline mocked unit tests for speaker mapping, Zira preservation, switching, Stop, and UI."""
 
-    def test_default_voice_remains_microsoft_zira_and_twenty_voices_mapped(self):
-        self.assertEqual(DEFAULT_TTS_BACKEND, "sapi")
+    def test_default_voice_is_female_voice_08_af_kore_and_twenty_voices_mapped(self):
+        self.assertEqual(DEFAULT_TTS_BACKEND, "sherpa_kokoro")
+        self.assertEqual(DEFAULT_KOKORO_VOICE_LABEL, "Female Voice 08")
+        self.assertEqual(DEFAULT_KOKORO_SPEAKER_NAME, "af_kore")
+        self.assertEqual(DEFAULT_KOKORO_SPEAKER_ID, 5)
         self.assertEqual(DEFAULT_TTS_VOICE, "Microsoft Zira Desktop")
         self.assertEqual(ALTERNATIVE_TTS_VOICE, "Microsoft David Desktop")
         self.assertIn(AUDITION_SENTENCE_1, AUDITION_TEXT)
         self.assertIn(AUDITION_SENTENCE_2, AUDITION_TEXT)
+
+        default_svc = TTSService()
+        self.assertEqual(default_svc.backend_name, "sherpa_kokoro")
+        self.assertEqual(default_svc.speaker_id, 5)
+        self.assertEqual(default_svc.voice_name, "Female Voice 08 (af_kore)")
+        self.assertTrue(default_svc.enable_sapi_fallback)
 
         self.assertEqual(len(KOKORO_AUDITION_VOICES), 20)
         females = [v for v in KOKORO_AUDITION_VOICES if v.gender == "female"]
         males = [v for v in KOKORO_AUDITION_VOICES if v.gender == "male"]
         self.assertEqual([v.label for v in females], [f"Female Voice {i:02d}" for i in range(1, 11)])
         self.assertEqual([v.label for v in males], [f"Male Voice {i:02d}" for i in range(1, 11)])
+        self.assertEqual(AUDITION_VOICE_BY_LABEL["Female Voice 08"].speaker_name, "af_kore")
+        self.assertEqual(AUDITION_VOICE_BY_LABEL["Female Voice 08"].speaker_id, 5)
         self.assertEqual(len({v.speaker_id for v in KOKORO_AUDITION_VOICES}), 20)
         self.assertEqual(len({v.speaker_name for v in KOKORO_AUDITION_VOICES}), 20)
 
@@ -192,7 +206,7 @@ class KokoroAuditionUnitTests(unittest.TestCase):
             svc.shutdown()
             self.assertFalse(svc.is_available())
 
-    def test_existing_sapi_zira_backend_remains_unaffected(self):
+    def test_existing_sapi_zira_backend_and_automatic_fallback_work(self):
         def _fake_runner(cmd, **kw):
             if "input" not in kw:
                 return subprocess.CompletedProcess(
@@ -205,6 +219,107 @@ class KokoroAuditionUnitTests(unittest.TestCase):
         self.assertEqual(svc.voice_name, "Microsoft Zira Desktop")
         self.assertTrue(svc.initialize())
         svc.shutdown()
+
+        # Automatic fallback to Microsoft Zira Desktop when Kokoro model dir is missing
+        with tempfile.TemporaryDirectory() as tmp:
+            fb_svc = TTSService(
+                backend=KOKORO_TTS_BACKEND,
+                kokoro_model_dir=Path(tmp) / "missing_kokoro",
+                enable_sapi_fallback=True,
+                runner_fn=_fake_runner,
+            )
+            self.assertTrue(fb_svc.initialize())
+            self.assertTrue(fb_svc.using_sapi_fallback)
+            self.assertEqual(fb_svc.backend_name, "sapi")
+            self.assertEqual(fb_svc.voice_name, "Microsoft Zira Desktop")
+            fb_svc.shutdown()
+
+    def test_left_ctrl_interruption_and_mic_gating_with_default_kokoro_backend(self):
+        from hotkey_monitor import LeftCtrlMonitor
+        from command_executor import CommandExecutor
+        from tet import TetAssistant
+
+        class _Sig:
+            def connect(self, _cb):
+                pass
+
+        class _FakeUI:
+            def __init__(self):
+                self.states = []
+                self.quit_requested = _Sig()
+
+            def set_state(self, state):
+                self.states.append(state)
+
+            def set_audio_level(self, _l):
+                pass
+
+            def set_response_level(self, _l):
+                pass
+
+            def set_activation_progress(self, _p):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mdir = Path(tmp)
+            (mdir / "model.int8.onnx").write_bytes(b"stub")
+            (mdir / "voices.bin").write_bytes(b"stub")
+            (mdir / "tokens.txt").write_bytes(b"stub")
+            (mdir / "espeak-ng-data").mkdir()
+
+            streams = []
+            backend = SherpaKokoroBackend(
+                model_dir=mdir,
+                tts_factory=lambda **_kw: _FakeKokoroEngine(synth_delay_s=0.01),
+            )
+            svc = TTSService(
+                kokoro_backend=backend,
+                stream_factory=lambda **_kw: streams.append(
+                    _ConcurrencyTrackingOutputStream(write_delay_s=0.03)
+                )
+                or streams[-1],
+            )
+            mon = LeftCtrlMonitor(hold_seconds=5.0, grace_seconds=0.4, key_state_fn=lambda: False)
+            mon.set_enabled(True)
+            assistant = TetAssistant(
+                ui=_FakeUI(),
+                hotkey_monitor=mon,
+                command_executor=CommandExecutor(enable_ai_intent=False),
+                tts_service=svc,
+                enable_daily_routine=False,
+                enable_ollama_autostart=False,
+            )
+            self.assertEqual(assistant.tts_service.speaker_id, 5)
+            self.assertTrue(assistant.tts_service.initialize())
+
+            muted_during_speak = []
+
+            def _speak_thread():
+                orig_write = _ConcurrencyTrackingOutputStream.write
+
+                def _spy_write(st, data):
+                    muted_during_speak.append(assistant.segmenter.is_muted())
+                    orig_write(st, data)
+
+                _ConcurrencyTrackingOutputStream.write = _spy_write
+                try:
+                    assistant._speak_response("Testing interruption with af_kore.")
+                finally:
+                    _ConcurrencyTrackingOutputStream.write = orig_write
+
+            t = threading.Thread(target=_speak_thread, daemon=True)
+            t.start()
+            deadline = time.monotonic() + 2.0
+            while not streams and time.monotonic() < deadline:
+                time.sleep(0.01)
+            time.sleep(0.05)
+            assistant._on_hotkey_activated()
+            t.join(timeout=2.0)
+
+            self.assertTrue(any(muted_during_speak))
+            self.assertFalse(assistant.segmenter.is_muted())
+            self.assertTrue(streams[-1].aborted)
+            assistant.stop()
 
     def test_pyside6_voice_audition_window_and_controller(self):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -294,6 +409,15 @@ class KokoroRealModelIntegrationTests(unittest.TestCase):
         # Ensure voices actually produce varied waveforms rather than returning identical audio
         self.assertGreater(len({sig[1:] for sig in generated_sigs}), 10)
         backend.shutdown()
+
+        # Verify default TTSService() initializes Female Voice 08 (af_kore, sid=5) on CPU
+        default_svc = TTSService(stream_factory=lambda **_kw: _ConcurrencyTrackingOutputStream(write_delay_s=0.0))
+        self.assertTrue(default_svc.initialize(), msg=f"Default init failed: {default_svc.last_error}")
+        self.assertEqual(default_svc.backend_name, "sherpa_kokoro")
+        self.assertEqual(default_svc.speaker_id, 5)
+        self.assertEqual(default_svc.voice_name, "Female Voice 08 (af_kore)")
+        self.assertFalse(default_svc.using_sapi_fallback)
+        default_svc.shutdown()
 
 
 if __name__ == "__main__":

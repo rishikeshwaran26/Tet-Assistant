@@ -23,10 +23,14 @@ import numpy as np
 import sounddevice as sd
 
 
-DEFAULT_TTS_BACKEND: Literal["sapi", "sherpa_kokoro"] = "sapi"
+DEFAULT_TTS_BACKEND: Literal["sapi", "sherpa_kokoro"] = "sherpa_kokoro"
+SAPI_TTS_BACKEND: Literal["sapi", "sherpa_kokoro"] = "sapi"
 KOKORO_TTS_BACKEND: Literal["sapi", "sherpa_kokoro"] = "sherpa_kokoro"
 DEFAULT_TTS_VOICE = "Microsoft Zira Desktop"
 ALTERNATIVE_TTS_VOICE = "Microsoft David Desktop"
+DEFAULT_KOKORO_VOICE_LABEL = "Female Voice 08"
+DEFAULT_KOKORO_SPEAKER_NAME = "af_kore"
+DEFAULT_KOKORO_SPEAKER_ID = 5
 DEFAULT_SYNTH_TIMEOUT_S = 15.0
 DEFAULT_CHUNK_MS = 40
 DEFAULT_KOKORO_MODEL_DIR = Path(__file__).resolve().parent / "models" / "kokoro-int8-multi-lang-v1_0"
@@ -182,7 +186,7 @@ class SherpaKokoroBackend:
         self,
         *,
         model_dir: Path | str = DEFAULT_KOKORO_MODEL_DIR,
-        speaker_id: int = 3,
+        speaker_id: int = DEFAULT_KOKORO_SPEAKER_ID,
         speed: float = DEFAULT_KOKORO_SPEED,
         num_threads: int = DEFAULT_KOKORO_THREADS,
         tts_factory: Callable[..., Any] | None = None,
@@ -381,45 +385,91 @@ def _build_synth_stdin_script(*, voice_name: str, out_wav: Path) -> str:
 
 
 class TTSService:
-    """Modular, interruptible local TTS + sounddevice playback service (SAPI default + optional Sherpa-Kokoro)."""
+    """Modular, interruptible local TTS + sounddevice service (Sherpa-Kokoro default, SAPI Zira fallback)."""
 
     def __init__(
         self,
         *,
-        voice_name: str = DEFAULT_TTS_VOICE,
-        backend: Literal["sapi", "sherpa_kokoro"] = DEFAULT_TTS_BACKEND,
+        voice_name: str | None = None,
+        backend: Literal["sapi", "sherpa_kokoro"] | None = None,
         kokoro_backend: SherpaKokoroBackend | None = None,
         kokoro_model_dir: Path | str = DEFAULT_KOKORO_MODEL_DIR,
-        speaker_id: int = 3,
+        speaker_id: int | None = None,
         speed: float = DEFAULT_KOKORO_SPEED,
         num_threads: int = DEFAULT_KOKORO_THREADS,
+        enable_sapi_fallback: bool | None = None,
         synth_timeout_s: float = DEFAULT_SYNTH_TIMEOUT_S,
         chunk_ms: int = DEFAULT_CHUNK_MS,
         level_gain: float = 6.0,
         runner_fn: Callable[..., subprocess.CompletedProcess] | None = None,
         stream_factory: Callable[..., Any] | None = None,
     ):
-        if backend not in ("sapi", "sherpa_kokoro"):
+        if backend is not None and backend not in ("sapi", "sherpa_kokoro"):
             raise ValueError(f"Unsupported TTS backend: {backend!r}")
-        self.backend_name: Literal["sapi", "sherpa_kokoro"] = (
-            KOKORO_TTS_BACKEND if kokoro_backend is not None else backend
+
+        if kokoro_backend is not None:
+            resolved_backend: Literal["sapi", "sherpa_kokoro"] = KOKORO_TTS_BACKEND
+        elif backend is not None:
+            resolved_backend = backend
+        elif runner_fn is not None or (
+            voice_name is not None and voice_name not in AUDITION_VOICE_BY_LABEL
+        ):
+            resolved_backend = SAPI_TTS_BACKEND
+        else:
+            resolved_backend = DEFAULT_TTS_BACKEND
+
+        self.backend_name: Literal["sapi", "sherpa_kokoro"] = resolved_backend
+        self.sapi_voice_name = (
+            voice_name
+            if (self.backend_name == SAPI_TTS_BACKEND and voice_name)
+            else DEFAULT_TTS_VOICE
         )
-        self.voice_name = voice_name
+        if enable_sapi_fallback is not None:
+            self.enable_sapi_fallback = bool(enable_sapi_fallback)
+        elif kokoro_backend is not None or backend == KOKORO_TTS_BACKEND or self.backend_name == SAPI_TTS_BACKEND:
+            self.enable_sapi_fallback = False
+        else:
+            self.enable_sapi_fallback = True
+
         self.synth_timeout_s = max(1.0, float(synth_timeout_s))
         self.chunk_ms = max(10, int(chunk_ms))
         self.level_gain = float(level_gain)
         self._runner = runner_fn or subprocess.run
         self._stream_factory = stream_factory or sd.OutputStream
-        self._kokoro_backend = kokoro_backend or (
-            SherpaKokoroBackend(
+
+        if kokoro_backend is not None:
+            self._kokoro_backend: SherpaKokoroBackend | None = kokoro_backend
+            eff_sid = kokoro_backend.speaker_id
+        elif self.backend_name == KOKORO_TTS_BACKEND:
+            if speaker_id is not None:
+                eff_sid = int(speaker_id)
+            elif voice_name in AUDITION_VOICE_BY_LABEL:
+                eff_sid = AUDITION_VOICE_BY_LABEL[voice_name].speaker_id
+            else:
+                eff_sid = DEFAULT_KOKORO_SPEAKER_ID
+            self._kokoro_backend = SherpaKokoroBackend(
                 model_dir=kokoro_model_dir,
-                speaker_id=speaker_id,
+                speaker_id=eff_sid,
                 speed=speed,
                 num_threads=num_threads,
             )
-            if self.backend_name == KOKORO_TTS_BACKEND
-            else None
-        )
+        else:
+            self._kokoro_backend = None
+            eff_sid = DEFAULT_KOKORO_SPEAKER_ID
+
+        self.speaker_id = eff_sid
+        if self.backend_name == KOKORO_TTS_BACKEND:
+            spec = next((v for v in KOKORO_AUDITION_VOICES if v.speaker_id == eff_sid), None)
+            if spec is not None:
+                self.voice_name = f"{spec.label} ({spec.speaker_name})"
+            else:
+                spk_name = next(
+                    (name for name, idx in KOKORO_ENGLISH_SPEAKERS.items() if idx == eff_sid),
+                    f"sid={eff_sid}",
+                )
+                self.voice_name = spk_name
+        else:
+            self.voice_name = self.sapi_voice_name
 
         self._lifecycle_lock = threading.Lock()
         self._speak_lock = threading.Lock()
@@ -430,21 +480,43 @@ class TTSService:
         self._available = False
         self._installed_voices: tuple[str, ...] = ()
         self.last_error: str | None = None
+        self.using_sapi_fallback = False
 
     def initialize(self) -> bool:
         """Probe the configured local TTS backend and verify voice availability."""
         self.last_error = None
+        self.using_sapi_fallback = False
         if self._kokoro_backend is not None:
             ok = self._kokoro_backend.initialize()
-            if not ok:
+            if ok:
+                self._installed_voices = tuple(v.label for v in KOKORO_AUDITION_VOICES)
+                self._available = True
+                return True
+            kokoro_err = self._kokoro_backend.last_error
+            if not self.enable_sapi_fallback:
                 self._available = False
                 self._installed_voices = ()
-                self.last_error = self._kokoro_backend.last_error
+                self.last_error = kokoro_err
                 return False
-            self._installed_voices = tuple(v.label for v in KOKORO_AUDITION_VOICES)
-            self._available = True
-            return True
 
+            # Fall back to Windows System.Speech Microsoft Zira Desktop cleanly
+            self._kokoro_backend = None
+            self.backend_name = SAPI_TTS_BACKEND
+            self.voice_name = self.sapi_voice_name
+            sapi_ok = self._initialize_sapi()
+            if sapi_ok:
+                self.using_sapi_fallback = True
+                if kokoro_err:
+                    self.last_error = f"Fell back to {self.voice_name}: {kokoro_err}"
+            else:
+                self.last_error = (
+                    f"Kokoro unavailable ({kokoro_err}); SAPI fallback failed ({self.last_error})."
+                )
+            return sapi_ok
+
+        return self._initialize_sapi()
+
+    def _initialize_sapi(self) -> bool:
         encoded = _encode_ps(_build_voice_probe_script())
         try:
             proc = self._runner(

@@ -26,7 +26,7 @@ from ollama_intent_client import (
 )
 
 
-GREETING_TEXT = "Hey Rishi! I'm ready. What about you?"
+GREETING_TEXT = "Hey, Boss! Good to have you back. All set here. What are we working on today?"
 DAILY_QUESTION_TEXT = "Shall we begin our three daily tasks?"
 ACCEPTED_TEXT = "Alright! Let's get started."
 DECLINED_TEXT = "No problem! We'll try next time."
