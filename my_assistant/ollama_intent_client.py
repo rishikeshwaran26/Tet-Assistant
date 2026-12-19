@@ -104,6 +104,57 @@ class OllamaIntentClient:
         except (urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
             return False, [], f"Ollama unavailable: {exc}"
 
+    def reset_cooldown(self) -> None:
+        """Clear any active error cooldown (e.g., after background Ollama startup succeeds)."""
+        self._cooldown_until = 0.0
+
+    def query_structured_json(
+        self,
+        utterance: str,
+        *,
+        system_prompt: str,
+        json_schema: dict[str, Any],
+        model: str | None = None,
+        timeout_s: float | None = None,
+    ) -> OllamaClientResult:
+        """Request an arbitrary validated JSON payload string in `raw_text` from local Ollama."""
+        cleaned_utterance = utterance.strip()
+        if not cleaned_utterance:
+            return OllamaClientResult(
+                ok=False,
+                error="Empty utterance",
+                error_kind="invalid_schema",
+            )
+
+        if self.cooldown_s > 0.0 and time.monotonic() < self._cooldown_until:
+            return OllamaClientResult(
+                ok=False,
+                error="Ollama in cooldown after recent connection/timeout failure",
+                error_kind="unavailable",
+            )
+
+        if not self._request_lock.acquire(blocking=False):
+            return OllamaClientResult(
+                ok=False,
+                error="Another Ollama intent request is already in progress",
+                error_kind="unavailable",
+            )
+
+        try:
+            content, err_res, latency_ms = self._post_chat_locked(
+                cleaned_utterance,
+                system_prompt=system_prompt,
+                json_schema=json_schema,
+                model=model,
+                timeout_s=timeout_s,
+            )
+            if err_res is not None:
+                return err_res
+            self._cooldown_until = 0.0
+            return OllamaClientResult(ok=True, raw_text=content, latency_ms=latency_ms)
+        finally:
+            self._request_lock.release()
+
     def classify_intent(
         self,
         utterance: str,
@@ -156,128 +207,17 @@ class OllamaIntentClient:
         model: str | None = None,
         timeout_s: float | None = None,
     ) -> OllamaClientResult:
-        messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
-        if history_messages:
-            for item in history_messages:
-                if (
-                    isinstance(item, dict)
-                    and item.get("role") in ("user", "assistant")
-                    and isinstance(item.get("content"), str)
-                    and item["content"].strip()
-                ):
-                    messages.append({"role": item["role"], "content": item["content"].strip()})
-        messages.append({"role": "user", "content": cleaned_utterance})
-
-        payload: dict[str, Any] = {
-            "model": model or self.model,
-            "messages": messages,
-            "stream": False,
-            "think": False,
-            "format": INTENT_JSON_SCHEMA,
-            "options": {
-                "temperature": 0.0,
-                "num_predict": self.num_predict,
-                "num_ctx": self.num_ctx,
-            },
-            "keep_alive": self.keep_alive,
-        }
-
-        req = urllib.request.Request(
-            f"{self.base_url}/api/chat",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
+        content, err_res, latency_ms = self._post_chat_locked(
+            cleaned_utterance,
+            system_prompt=system_prompt,
+            json_schema=INTENT_JSON_SCHEMA,
+            history_messages=history_messages,
+            model=model,
+            timeout_s=timeout_s,
         )
-        effective_timeout = self.timeout_s if timeout_s is None else max(0.5, float(timeout_s))
-        t0 = time.perf_counter()
-
-        try:
-            with self._opener(req, effective_timeout) as resp:
-                raw_body = resp.read().decode("utf-8")
-        except TimeoutError as exc:
-            if self.cooldown_s > 0.0:
-                self._cooldown_until = time.monotonic() + self.cooldown_s
-            return OllamaClientResult(
-                ok=False,
-                error=f"Ollama request timed out after {effective_timeout:.1f}s: {exc}",
-                error_kind="timeout",
-                latency_ms=(time.perf_counter() - t0) * 1000.0,
-            )
-        except urllib.error.HTTPError as exc:
-            return OllamaClientResult(
-                ok=False,
-                error=f"Ollama HTTP {exc.code}: {exc.reason}",
-                error_kind="http_error",
-                latency_ms=(time.perf_counter() - t0) * 1000.0,
-            )
-        except urllib.error.URLError as exc:
-            reason = getattr(exc, "reason", exc)
-            if self.cooldown_s > 0.0:
-                self._cooldown_until = time.monotonic() + self.cooldown_s
-            if isinstance(reason, TimeoutError):
-                return OllamaClientResult(
-                    ok=False,
-                    error=f"Ollama request timed out: {reason}",
-                    error_kind="timeout",
-                    latency_ms=(time.perf_counter() - t0) * 1000.0,
-                )
-            return OllamaClientResult(
-                ok=False,
-                error=f"Ollama server unavailable: {reason}",
-                error_kind="unavailable",
-                latency_ms=(time.perf_counter() - t0) * 1000.0,
-            )
-        except OSError as exc:
-            if self.cooldown_s > 0.0:
-                self._cooldown_until = time.monotonic() + self.cooldown_s
-            return OllamaClientResult(
-                ok=False,
-                error=f"Ollama connection error: {exc}",
-                error_kind="unavailable",
-                latency_ms=(time.perf_counter() - t0) * 1000.0,
-            )
-
-        latency_ms = (time.perf_counter() - t0) * 1000.0
-
-        try:
-            envelope = json.loads(raw_body)
-        except json.JSONDecodeError as exc:
-            return OllamaClientResult(
-                ok=False,
-                raw_text=raw_body,
-                error=f"Invalid JSON envelope from Ollama: {exc}",
-                error_kind="invalid_json",
-                latency_ms=latency_ms,
-            )
-
-        if not isinstance(envelope, dict):
-            return OllamaClientResult(
-                ok=False,
-                raw_text=raw_body,
-                error="Ollama response envelope must be a JSON object",
-                error_kind="invalid_json",
-                latency_ms=latency_ms,
-            )
-
-        if envelope.get("error"):
-            return OllamaClientResult(
-                ok=False,
-                raw_text=raw_body,
-                error=f"Ollama model error: {envelope['error']}",
-                error_kind="model_error",
-                latency_ms=latency_ms,
-            )
-
-        message_obj = envelope.get("message")
-        content = message_obj.get("content") if isinstance(message_obj, dict) else None
-        if not isinstance(content, str) or not content.strip():
-            return OllamaClientResult(
-                ok=False,
-                raw_text=raw_body,
-                error="Missing message.content in Ollama response",
-                error_kind="invalid_schema",
-                latency_ms=latency_ms,
-            )
+        if err_res is not None:
+            return err_res
+        assert content is not None
 
         prediction, schema_err = parse_and_validate_intent_payload(content)
         if prediction is None:
@@ -301,3 +241,177 @@ class OllamaIntentClient:
             raw_text=content,
             latency_ms=latency_ms,
         )
+
+    def _post_chat_locked(
+        self,
+        cleaned_utterance: str,
+        *,
+        system_prompt: str,
+        json_schema: dict[str, Any],
+        history_messages: Sequence[dict[str, str]] | None = None,
+        model: str | None = None,
+        timeout_s: float | None = None,
+    ) -> tuple[str | None, OllamaClientResult | None, float]:
+        messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
+        if history_messages:
+            for item in history_messages:
+                if (
+                    isinstance(item, dict)
+                    and item.get("role") in ("user", "assistant")
+                    and isinstance(item.get("content"), str)
+                    and item["content"].strip()
+                ):
+                    messages.append({"role": item["role"], "content": item["content"].strip()})
+        messages.append({"role": "user", "content": cleaned_utterance})
+
+        payload: dict[str, Any] = {
+            "model": model or self.model,
+            "messages": messages,
+            "stream": False,
+            "think": False,
+            "format": json_schema,
+            "options": {
+                "temperature": 0.0,
+                "num_predict": self.num_predict,
+                "num_ctx": self.num_ctx,
+            },
+            "keep_alive": self.keep_alive,
+        }
+
+        req = urllib.request.Request(
+            f"{self.base_url}/api/chat",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        effective_timeout = self.timeout_s if timeout_s is None else max(0.5, float(timeout_s))
+        t0 = time.perf_counter()
+
+        try:
+            with self._opener(req, effective_timeout) as resp:
+                raw_body = resp.read().decode("utf-8")
+        except TimeoutError as exc:
+            if self.cooldown_s > 0.0:
+                self._cooldown_until = time.monotonic() + self.cooldown_s
+            return (
+                None,
+                OllamaClientResult(
+                    ok=False,
+                    error=f"Ollama request timed out after {effective_timeout:.1f}s: {exc}",
+                    error_kind="timeout",
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                ),
+                (time.perf_counter() - t0) * 1000.0,
+            )
+        except urllib.error.HTTPError as exc:
+            latency_ms = (time.perf_counter() - t0) * 1000.0
+            return (
+                None,
+                OllamaClientResult(
+                    ok=False,
+                    error=f"Ollama HTTP {exc.code}: {exc.reason}",
+                    error_kind="http_error",
+                    latency_ms=latency_ms,
+                ),
+                latency_ms,
+            )
+        except urllib.error.URLError as exc:
+            reason = getattr(exc, "reason", exc)
+            latency_ms = (time.perf_counter() - t0) * 1000.0
+            if self.cooldown_s > 0.0:
+                self._cooldown_until = time.monotonic() + self.cooldown_s
+            if isinstance(reason, TimeoutError):
+                return (
+                    None,
+                    OllamaClientResult(
+                        ok=False,
+                        error=f"Ollama request timed out: {reason}",
+                        error_kind="timeout",
+                        latency_ms=latency_ms,
+                    ),
+                    latency_ms,
+                )
+            return (
+                None,
+                OllamaClientResult(
+                    ok=False,
+                    error=f"Ollama server unavailable: {reason}",
+                    error_kind="unavailable",
+                    latency_ms=latency_ms,
+                ),
+                latency_ms,
+            )
+        except OSError as exc:
+            latency_ms = (time.perf_counter() - t0) * 1000.0
+            if self.cooldown_s > 0.0:
+                self._cooldown_until = time.monotonic() + self.cooldown_s
+            return (
+                None,
+                OllamaClientResult(
+                    ok=False,
+                    error=f"Ollama connection error: {exc}",
+                    error_kind="unavailable",
+                    latency_ms=latency_ms,
+                ),
+                latency_ms,
+            )
+
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+
+        try:
+            envelope = json.loads(raw_body)
+        except json.JSONDecodeError as exc:
+            return (
+                None,
+                OllamaClientResult(
+                    ok=False,
+                    raw_text=raw_body,
+                    error=f"Invalid JSON envelope from Ollama: {exc}",
+                    error_kind="invalid_json",
+                    latency_ms=latency_ms,
+                ),
+                latency_ms,
+            )
+
+        if not isinstance(envelope, dict):
+            return (
+                None,
+                OllamaClientResult(
+                    ok=False,
+                    raw_text=raw_body,
+                    error="Ollama response envelope must be a JSON object",
+                    error_kind="invalid_json",
+                    latency_ms=latency_ms,
+                ),
+                latency_ms,
+            )
+
+        if envelope.get("error"):
+            return (
+                None,
+                OllamaClientResult(
+                    ok=False,
+                    raw_text=raw_body,
+                    error=f"Ollama model error: {envelope['error']}",
+                    error_kind="model_error",
+                    latency_ms=latency_ms,
+                ),
+                latency_ms,
+            )
+
+        message_obj = envelope.get("message")
+        content = message_obj.get("content") if isinstance(message_obj, dict) else None
+        if not isinstance(content, str) or not content.strip():
+            return (
+                None,
+                OllamaClientResult(
+                    ok=False,
+                    raw_text=raw_body,
+                    error="Missing message.content in Ollama response",
+                    error_kind="invalid_schema",
+                    latency_ms=latency_ms,
+                ),
+                latency_ms,
+            )
+
+        return content, None, latency_ms

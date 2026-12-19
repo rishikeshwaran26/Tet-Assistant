@@ -41,3 +41,8 @@ audio_samples/
 # Intermediate step backups (pre-Phase-1 baselines are retained)
 *.step*.bak
 *.phase2_*.bak
+*.phase3_*.bak
+*.daily_routine.bak
+
+# Runtime local daily routine state
+daily_routine_state.json

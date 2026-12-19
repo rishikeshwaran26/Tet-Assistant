@@ -14,6 +14,13 @@ from command_executor import (
     format_spoken_feedback,
     normalize_command_text,
 )
+from daily_routine import (
+    BrowserRoutineLauncher,
+    DailyRoutineCoordinator,
+    OllamaStartupManager,
+    PARTIAL_LAUNCH_ERROR_TEXT,
+    resolve_chrome_executable,
+)
 from hotkey_monitor import LeftCtrlMonitor
 from tts_service import TTSService, sanitize_spoken_text
 from ui.tet_ui import TetUI
@@ -65,6 +72,10 @@ class TetAssistant:
         command_executor: CommandExecutor | None = None,
         tts_service: TTSService | None = None,
         enable_tts: bool = True,
+        daily_routine: DailyRoutineCoordinator | None = None,
+        enable_daily_routine: bool = True,
+        ollama_startup_manager: OllamaStartupManager | None = None,
+        enable_ollama_autostart: bool = True,
     ):
         self.ui = ui
         self.running = True
@@ -76,9 +87,35 @@ class TetAssistant:
         self._listening_started_at: float | None = None
         self._last_processed_segment_id = 0
         self._pending_confirmation: PendingIntentAction | None = None
+        self._pending_daily_routine = False
         self._speech_interrupted_during_turn = False
         self.command_executor = command_executor or CommandExecutor(enable_ai_intent=True)
         self.tts_service = tts_service if tts_service is not None else (TTSService() if enable_tts else None)
+        self.enable_daily_routine = enable_daily_routine
+        self.enable_ollama_autostart = enable_ollama_autostart
+        shared_ollama = self._get_ollama_client()
+        self.daily_routine = daily_routine or (
+            DailyRoutineCoordinator(
+                launcher=BrowserRoutineLauncher(
+                    chrome_exe_resolver=lambda: resolve_chrome_executable(
+                        catalog=(
+                            self.command_executor.get_catalog()
+                            if hasattr(self.command_executor, "get_catalog")
+                            else None
+                        )
+                    )
+                ),
+                ollama_client=shared_ollama,
+            )
+            if enable_daily_routine
+            else None
+        )
+        self.ollama_startup_manager = ollama_startup_manager or (
+            OllamaStartupManager(client=shared_ollama)
+            if (enable_ollama_autostart and shared_ollama is not None)
+            else None
+        )
+        self._ollama_startup_thread: threading.Thread | None = None
 
         self.signals = TetSignals()
         self.signals.state_changed.connect(self.ui.set_state)
@@ -104,6 +141,15 @@ class TetAssistant:
         self.ui.quit_requested.connect(self.stop)
         self._set_state("LOADING")
 
+    def _get_ollama_client(self):
+        if hasattr(self.command_executor, "_get_intent_router"):
+            try:
+                router = self.command_executor._get_intent_router()
+                return getattr(router, "_client", None)
+            except Exception:
+                return None
+        return None
+
     def _set_state(self, new_state: str, reset_listening_timer: bool = True):
         with self._state_lock:
             self.state = new_state
@@ -113,6 +159,7 @@ class TetAssistant:
             elif new_state == "IDLE":
                 self._listening_started_at = None
                 self._pending_confirmation = None
+                self._pending_daily_routine = False
         self.signals.state_changed.emit(new_state)
 
     def _handle_model_error(self, message: str):
@@ -290,6 +337,93 @@ class TetAssistant:
 
         return spoke_ok
 
+    def start_ollama_in_background(self) -> threading.Thread | None:
+        """Ensure local Ollama + qwen3.5:4b starts asynchronously without blocking UI/startup."""
+        if not self.enable_ollama_autostart or self.ollama_startup_manager is None:
+            return None
+        if self._ollama_startup_thread is not None and self._ollama_startup_thread.is_alive():
+            return self._ollama_startup_thread
+
+        def _worker():
+            status = self.ollama_startup_manager.ensure_running(stop_event=self._stop_event)
+            if status.server_running and status.model_available:
+                origin = "started by Tet" if status.started_by_tet else "already running"
+                print(
+                    f"[OLLAMA] Ready ({origin}; model '{self.ollama_startup_manager.required_model}' available).",
+                    flush=True,
+                )
+            elif status.server_running and not status.model_available:
+                print(
+                    f"[OLLAMA WARNING] {status.error}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            elif not self._stop_event.is_set():
+                print(
+                    f"[OLLAMA WARNING] Local Ollama unavailable ({status.error}). Deterministic commands remain active.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+        t = threading.Thread(target=_worker, name="TetOllamaStartup", daemon=True)
+        self._ollama_startup_thread = t
+        t.start()
+        return t
+
+    def _clear_pending_audio_segments(self) -> None:
+        q = self.segmenter.utterance_queue
+        while True:
+            try:
+                seg = q.get_nowait()
+                self._last_processed_segment_id = max(
+                    self._last_processed_segment_id, seg.segment_id
+                )
+            except queue.Empty:
+                break
+
+    def run_startup_daily_routine_if_due(self) -> bool:
+        """Greet once per calendar day after Whisper, mic, and TTS are ready."""
+        if not self.enable_daily_routine or self.daily_routine is None:
+            return False
+        if not self.running or self._stop_event.is_set() or self.model is None:
+            return False
+        with self._state_lock:
+            if self.state != "IDLE":
+                return False
+
+        should_ask, cfg_err = self.daily_routine.try_begin_startup_prompt()
+        if cfg_err:
+            print(f"[DAILY ROUTINE ERROR] {cfg_err}", file=sys.stderr, flush=True)
+            return False
+        if not should_ask:
+            return False
+
+        prompt_text = self.daily_routine.build_startup_speech()
+        print(f"[DAILY ROUTINE] {prompt_text}", flush=True)
+        if self.tts_service is None or not self.tts_service.is_available():
+            print(
+                "[DAILY ROUTINE WARNING] TTS unavailable; skipping spoken daily prompt.",
+                file=sys.stderr,
+                flush=True,
+            )
+            return False
+
+        self._clear_pending_audio_segments()
+        self._speech_interrupted_during_turn = False
+        spoke_ok = self._speak_response(prompt_text)
+        if not spoke_ok or self._stop_event.is_set():
+            self._pending_daily_routine = False
+            with self._state_lock:
+                if self.state != "LISTENING":
+                    self.state = "IDLE"
+                    self._listening_started_at = None
+            self.signals.state_changed.emit("IDLE")
+            return False
+
+        self._pending_daily_routine = True
+        self._set_state("LISTENING", reset_listening_timer=True)
+        return True
+
     def _emit_command_result(self, result):
         if result.ambiguous:
             print(f"[COMMAND AMBIGUOUS] {result.message}", flush=True)
@@ -327,6 +461,59 @@ class TetAssistant:
                 return
             if text:
                 print(f"Command heard: {text}", flush=True)
+                if self._pending_daily_routine and self.daily_routine is not None:
+                    if (
+                        self._ollama_startup_thread is not None
+                        and self._ollama_startup_thread.is_alive()
+                    ):
+                        self._ollama_startup_thread.join(timeout=3.0)
+                    outcome = self.daily_routine.evaluate_response(text)
+                    if self._stop_event.is_set():
+                        return
+                    if outcome.keep_listening:
+                        print(f"[DAILY ROUTINE] {outcome.spoken_text}", flush=True)
+                        self._speak_response(outcome.spoken_text)
+                        if self._stop_event.is_set():
+                            return
+                        self._set_state("LISTENING", reset_listening_timer=True)
+                        return
+
+                    self._pending_daily_routine = False
+                    if outcome.decision == "YES":
+                        print(f"[DAILY ROUTINE] {outcome.spoken_text}", flush=True)
+                        spoke_ok = self._speak_response(outcome.spoken_text)
+                        if self._stop_event.is_set():
+                            return
+                        summary = self.daily_routine.launch_daily_tasks()
+                        if not summary.all_opened:
+                            print(
+                                f"[DAILY ROUTINE ERROR] {summary.error}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            err_spoke = self._speak_response(PARTIAL_LAUNCH_ERROR_TEXT)
+                            spoke_ok = spoke_ok or err_spoke
+                        opened_any = any(r.opened for r in summary.results)
+                        with self._state_lock:
+                            self.state = "IDLE"
+                            self._listening_started_at = None
+                            self._pending_confirmation = None
+                        self.signals.state_changed.emit(
+                            "COMPLETED" if (spoke_ok or opened_any) else "IDLE"
+                        )
+                        return
+
+                    print(f"[DAILY ROUTINE] {outcome.spoken_text}", flush=True)
+                    spoke_ok = self._speak_response(outcome.spoken_text)
+                    if self._stop_event.is_set():
+                        return
+                    with self._state_lock:
+                        self.state = "IDLE"
+                        self._listening_started_at = None
+                        self._pending_confirmation = None
+                    self.signals.state_changed.emit("COMPLETED" if spoke_ok else "IDLE")
+                    return
+
                 pending = self._pending_confirmation
                 if pending is not None:
                     norm = normalize_command_text(text)
@@ -423,6 +610,8 @@ class TetAssistant:
         self.audio_capture.stop()
 
     def run(self):
+        self.start_ollama_in_background()
+
         if not self.initialize_model():
             return
 
@@ -451,6 +640,8 @@ class TetAssistant:
         print("================================")
         print('Say "Hey Tet" or "Hello Tet", or hold Left Ctrl for 5s.')
         print()
+
+        self.run_startup_daily_routine_if_due()
 
         while self.running and not self._stop_event.is_set():
             try:

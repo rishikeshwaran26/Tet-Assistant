@@ -66,12 +66,19 @@ Tet is a Windows desktop voice assistant prototype built with Python, PySide6, F
   - **Local Text-to-Speech (`tts_service.py`):** Synthesizes responses offline via Windows `System.Speech` (PowerShell reading UTF-8 text from `stdin` into a temporary WAV, then streaming 16-bit PCM chunks through `sounddevice.OutputStream`) using `Microsoft Zira Desktop` by default (`Microsoft David Desktop` configurable). Emits real-time RMS `response_level` values for the UI waveform, supports immediate interruption (`interrupt_speech()`, both `0.4 s` and `5.0 s` Left Ctrl hold, `OutputStream.abort()` on cancel vs `stop()` on completion, plus pre-playback hold/interrupt race protection), and enforces single-active-playback + temporary WAV cleanup.
   - **Feedback Gating & Memory:** `SpeechSegmenter.set_muted()` + `AudioCapture.clear_preroll()` mute microphone wake/command segmentation during TTS playback without restarting the physical input stream. `IntentRouter` retains a bounded `3`-turn session-only in-memory conversation history for `GENERAL_CONVERSATION` follow-ups.
   - **UI `RESPONDING` Lifecycle:** `TetAssistant` emits `RESPONDING` only when `TTSService` actually begins playback (`response_level` drives the waveform), transitioning to `COMPLETED` only on completed playback or executed actions and returning cleanly to `IDLE` when speech is empty or TTS fails.
-- **Ollama Startup Requirements:**
-  - Start the local Ollama service before launching Tet so natural-language intent fallback is available (`ollama list` should include `qwen3.5:4b`; if Ollama is not running, Tet falls back cleanly to Phase 2.5 deterministic commands).
+- **Ollama Startup Requirements (Automated):**
+  - On startup, `OllamaStartupManager` (`daily_routine.py`) checks in the background whether local `http://127.0.0.1:11434` is already responding; if not, it launches `ollama serve` asynchronously without spawning duplicates, waits up to `15 s` cleanly (non-blocking to the Qt GUI), and verifies `qwen3.5:4b` is installed without downloading models. If Ollama is unreachable or missing `qwen3.5:4b`, Tet continues running deterministic commands safely.
+- **Daily Startup Routine (`my_assistant/daily_routine.py`):**
+  - **Greeting & Voice Prompt:** Once Whisper, microphone capture, and Microsoft Zira TTS are ready, Tet greets `"Hey Rishi! I'm ready. What about you?"` and asks `"Shall we begin our three daily tasks?"` **at most once per Windows local calendar day**.
+  - **Crash-Safe Persistence:** `DailyRoutineStateStore` atomically persists today's local date (`daily_routine_state.json`, excluded from Git) **before** speaking the prompt so same-day restarts, crashes, YES acceptance, or NO declines never repeat the question or reopen tabs on restart.
+  - **Natural YES/NO Interpretation & Chrome Profiles:** Uses local `qwen3.5:4b` structured JSON classification (with deterministic offline fallback for common YES/NO phrases and clarification prompts on ambiguity). On **YES** (`"Alright! Let's get started."`), opens sequential separate tabs without closing existing tabs or filling credentials/CAPTCHAs:
+    - **`Profile 1` (`Rishikesh (rishi)`):** `https://leetcode.com/` and `https://2captcha.com/`
+    - **`Profile 3` (`SHIVTECH`):** `https://studio.youtube.com/`
+  - On **NO**, Tet responds `"No problem! We'll try next time."` and opens no websites.
 - **Multi-Installation Disambiguation (`my_assistant/app_discovery.py`, `my_assistant/intent_router.py`):** Same-executable duplicates merge cleanly, while genuinely separate installations sharing a display name (such as per-user and system-wide `Visual Studio Code` installs) stay safely separate, display distinct `(User install)` / `(System install)` + path labels on ambiguity, and support explicit scoped aliases (e.g. `"Visual Studio Code user install"`, `"VS Code system"`).
 - **Verification & Current Limitations:**
-  - **Automated & Live Ollama Tests:** Verified **`78/80`** tests passing (`2` live Ollama tests skipped unless explicitly enabled), including **`13/13`** `tests/test_tts_service.py` tests (covering TTS, feedback gating, 3-turn memory, Ollama timeout/unavailability, circuit-breaker cooldown & recovery, error preservation, TTS failure/empty-response UI transitions, deterministic fallback while Ollama is offline, Left Ctrl active & pre-playback speech interruption without entering `LISTENING`, and `OutputStream.abort()` vs `stop()`), VS Code User/System disambiguation tests, standalone `"Tet"` / `"Hey Tet"` / `"Hello Tet"` wake-word tests, mocked `Phase3Step3PipelineIntegrationTests`, `IntentRecognitionUnitTests`, and live `qwen3.5:4b` tests across all 8 natural-language phrases when enabled, plus `9/9 (100.0%)` 17-WAV baseline command accuracy (`5/6` wake phrases, `0` noise false triggers). Measured `qwen3.5:4b` (`3.1 GB`, `100% GPU`, `num_ctx=2048`) alongside Faster-Whisper `tiny.en` on the RTX 5050 Laptop GPU (`6032 MiB / 8151 MiB` VRAM used, `~5.87 s` initial reload latency, `~1.45 s` subsequent average).
-  - *Limitations:* Live microphone, Windows SAPI voice output, interruption, and physical laptop end-to-end verification of Phase 3 Step 3 & Step 4, standalone `"Tet"` wake activation, and multi-install Visual Studio Code disambiguation awaits manual user testing.
+  - **Automated & Live Ollama Tests:** Verified **`88/88`** tests passing (`0` failed, `0` skipped with local Ollama running), including **`8/8`** `tests/test_daily_routine.py` tests (YES/NO/ambiguous recognition with and without Ollama, crash-safe once-per-day persistence across YES/NO/next-day restarts, missing Chrome profile & missing website config handling, `ollama serve` startup/reuse/timeout/missing-model handling, TTS unavailability, and deterministic command preservation), **`13/13`** `tests/test_tts_service.py` tests, VS Code User/System disambiguation tests, standalone `"Tet"` / `"Hey Tet"` / `"Hello Tet"` wake-word tests, mocked `Phase3Step3PipelineIntegrationTests`, `IntentRecognitionUnitTests`, and live `qwen3.5:4b` integration tests, plus `9/9 (100.0%)` 17-WAV baseline command accuracy (`5/6` wake phrases, `0` noise false triggers). Measured `qwen3.5:4b` (`3.1 GB`, `100% GPU`, `num_ctx=2048`) alongside Faster-Whisper `tiny.en` on the RTX 5050 Laptop GPU (`6032 MiB / 8151 MiB` VRAM used, `~5.87 s` initial reload latency, `~1.45 s` subsequent average).
+  - *Limitations:* Live end-to-end physical laptop verification of the daily startup voice prompt, real Chrome profile tab opening, Windows SAPI voice interruption, standalone `"Tet"` wake activation, and multi-install Visual Studio Code disambiguation awaits manual user testing.
 
 ### Tet UI v3.0 (Step 1 + Visual Correction) — Borderless Holographic Shell & Global Window Switching
 - **Implemented (`my_assistant/ui/tet_ui.py`, `my_assistant/tet.py`):**
@@ -101,6 +108,7 @@ my_assistant/
 ├── ollama_intent_client.py       # Phase 3 local-only Ollama HTTP JSON client
 ├── intent_router.py              # Phase 3 safety-gated natural-language intent router
 ├── tts_service.py                # Phase 3 Step 4 Windows System.Speech + sounddevice TTS service
+├── daily_routine.py              # Startup greeting, once-per-day persistence, Chrome tabs & Ollama autostart
 ├── record_baseline_samples.py    # Interactive 17-sample baseline WAV recorder
 ├── benchmark_baseline.py         # Offline segmenter + Whisper accuracy benchmark
 ├── ui/
@@ -110,6 +118,7 @@ my_assistant/
 │   ├── test_app_discovery.py
 │   ├── test_baseline_tools.py
 │   ├── test_command_executor.py
+│   ├── test_daily_routine.py
 │   ├── test_intent_recognition.py
 │   ├── test_tet_ui_v3.py
 │   ├── test_tts_service.py
